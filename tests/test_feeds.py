@@ -111,6 +111,8 @@ def test_generate_custom_feed_empty(tmp_path, monkeypatch):
     (tmp_path / "audio").mkdir()
     db.init_db()
     feed = db.create_feed(slug="empty", upstream_url="https://example.com/e", title="Empty")
-    xml = generate_custom_feed_xml(feed, [], "http://localhost:8080")
+    xml = generate_custom_feed_xml(feed, [], "http://localhost:8080", feed_token="tok123")
     assert "<title>Empty</title>" in xml
-    assert "<item>" not in xml
+    assert xml.count("<item>") == 1
+    assert "Subscribed — waiting for next new episode" in xml
+    assert "http://localhost:8080/f/tok123/placeholder.mp3" in xml

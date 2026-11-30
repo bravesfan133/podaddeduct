@@ -54,6 +54,7 @@ class Episode:
     size_bytes: int = 0
     last_served_at: str | None = None
     description: str = ""
+    metrics_json: str = "{}"
 
 
 def pub_ts_for(pub_date: str | None) -> float:
@@ -140,6 +141,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE episodes ADD COLUMN chapters_url TEXT")
     if "description" not in ep_cols:
         conn.execute("ALTER TABLE episodes ADD COLUMN description TEXT NOT NULL DEFAULT ''")
+    if "metrics_json" not in ep_cols:
+        conn.execute("ALTER TABLE episodes ADD COLUMN metrics_json TEXT NOT NULL DEFAULT '{}'")
     # Backfill sortable timestamps for rows written before pub_ts existed.
     try:
         stale = conn.execute(
@@ -155,9 +158,9 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_gemini_detector(conn: sqlite3.Connection) -> None:
-    """Map leftover OpenCode / Zen model IDs to gemini-3.5-flash."""
+    """Map leftover OpenCode / Zen / older Gemini model IDs to gemini-3.5-flash-lite."""
     flag = conn.execute(
-        "SELECT value FROM kv WHERE key = ?", ("_migrated_gemini_detector_v2",)
+        "SELECT value FROM kv WHERE key = ?", ("_migrated_gemini_detector_v3",)
     ).fetchone()
     if flag:
         return
@@ -168,20 +171,20 @@ def _migrate_gemini_detector(conn: sqlite3.Connection) -> None:
         or val.startswith("opencode/")
         or "nemotron" in val.lower()
         or "deepseek" in val.lower()
-        or val in {"gemini-2.0-flash", "gemini-2.5-flash"}
+        or val in {"gemini-2.0-flash", "gemini-2.5-flash", "gemini-3.5-flash"}
     )
     if legacy:
         conn.execute(
             "INSERT INTO kv (key, value) VALUES (?, ?) "
             "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            ("gemini_model", "gemini-3.5-flash"),
+            ("gemini_model", "gemini-3.5-flash-lite"),
         )
     for dead in ("opencode_server_url", "opencode_fallback"):
         conn.execute("DELETE FROM kv WHERE key = ?", (dead,))
     conn.execute(
         "INSERT INTO kv (key, value) VALUES (?, ?) "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        ("_migrated_gemini_detector_v2", "1"),
+        ("_migrated_gemini_detector_v3", "1"),
     )
 
 
@@ -247,6 +250,7 @@ def _episode_from_row(row: sqlite3.Row) -> Episode:
         size_bytes=int(row["size_bytes"] or 0) if "size_bytes" in keys else 0,
         last_served_at=row["last_served_at"] if "last_served_at" in keys else None,
         description=row["description"] if "description" in keys else "",
+        metrics_json=(row["metrics_json"] or "{}") if "metrics_json" in keys else "{}",
     )
 
 
@@ -740,6 +744,13 @@ GLOBAL_DEFAULTS: dict[str, str] = {
     "auto_prepare_latest": "",
     # Ad detection (Gemini)
     "gemini_model": "",
+    "gemini_thinking_level": "",
+    "gemini_service_tier": "",
+    # Audio cutting & loudness normalization
+    "crossfade_ms": "",
+    "loudnorm_enabled": "",
+    "loudnorm_mode": "",
+    "target_lufs": "",
     # Transcription backend
     "stt_python": "",
     "stt_sidecar": "",
@@ -760,6 +771,12 @@ _RUNTIME_ATTRS: dict[str, str] = {
     "delete_original_after_cut": "delete_original_after_cut",
     "auto_prepare_latest": "auto_prepare_latest",
     "gemini_model": "gemini_model",
+    "gemini_thinking_level": "gemini_thinking_level",
+    "gemini_service_tier": "gemini_service_tier",
+    "crossfade_ms": "crossfade_ms",
+    "loudnorm_enabled": "loudnorm_enabled",
+    "loudnorm_mode": "loudnorm_mode",
+    "target_lufs": "target_lufs",
     "stt_python": "stt_python",
     "stt_sidecar": "stt_sidecar",
     "stt_model": "stt_model",
@@ -810,11 +827,14 @@ def _env_fallback(key: str) -> str:
 
 def runtime_str(key: str) -> str:
     """Effective string value: UI (kv) wins, then env, then code default."""
-    if key in GLOBAL_DEFAULTS:
-        with connect() as conn:
-            row = conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
-        if row and (row["value"] or "").strip():
-            return str(row["value"]).strip()
+    if key in GLOBAL_DEFAULTS and settings.db_path.exists():
+        try:
+            with connect() as conn:
+                row = conn.execute("SELECT value FROM kv WHERE key = ?", (key,)).fetchone()
+            if row and (row["value"] or "").strip():
+                return str(row["value"]).strip()
+        except sqlite3.OperationalError:
+            pass
     return _env_fallback(key).strip()
 
 
@@ -904,3 +924,179 @@ def touch_served(episode_id: int) -> None:
             "UPDATE episodes SET last_served_at = ?, updated_at = ? WHERE id = ?",
             (_utc_now(), _utc_now(), episode_id),
         )
+
+
+
+def get_episode_metrics(ep: Episode) -> dict[str, Any]:
+    """Return structured processing metrics for an episode, backfilling from ep.error note if older."""
+    import re
+
+    out: dict[str, Any] = {}
+    try:
+        raw = json.loads(ep.metrics_json or "{}")
+        if isinstance(raw, dict):
+            out.update(raw)
+    except (json.JSONDecodeError, TypeError):
+        pass
+
+    note = ep.error or ""
+    if "cost_usd" not in out and "$" in note:
+        m_cost = re.search(r"\$([0-9]+(?:\.[0-9]+)?)", note)
+        if m_cost:
+            try:
+                out["cost_usd"] = float(m_cost.group(1))
+            except ValueError:
+                pass
+    if "llm_seconds" not in out and "Detected via:" in note:
+        m_sec = re.search(r"·\s*([0-9]+(?:\.[0-9]+)?)s\s*·", note)
+        if m_sec:
+            try:
+                out["llm_seconds"] = float(m_sec.group(1))
+            except ValueError:
+                pass
+    if "model" not in out and "Detected via:" in note:
+        m_mod = re.search(r"\+\s*([^\s(]+)\s*\(([^/]+)/([^)]+)\)", note)
+        if m_mod:
+            out["model"] = m_mod.group(1)
+            out["service_tier"] = m_mod.group(2)
+            out["thinking_level"] = m_mod.group(3)
+    return out
+
+
+def compute_statistics() -> dict[str, Any]:
+    """Aggregate time-saved and AI/processing cost statistics globally and per podcast."""
+    feeds = list_feeds()
+    feed_by_id = {f.id: f for f in feeds}
+
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM episodes WHERE status IN ('ready', 'manual') ORDER BY updated_at DESC, id DESC"
+        ).fetchall()
+    processed_eps = [_episode_from_row(r) for r in rows]
+
+    per_show: dict[int, dict[str, Any]] = {}
+    for f in feeds:
+        per_show[f.id] = {
+            "feed_id": f.id,
+            "slug": f.slug,
+            "title": f.title or f.slug,
+            "artwork_url": f.artwork_url or "",
+            "episodes_processed": 0,
+            "ads_removed": 0,
+            "saved_seconds": 0.0,
+            "original_seconds": 0.0,
+            "ad_pct": 0.0,
+            "cost_usd": 0.0,
+            "avg_cost_usd": 0.0,
+            "avg_saved_seconds": 0.0,
+            "processing_seconds": 0.0,
+            "input_tokens": 0,
+            "output_tokens": 0,
+        }
+
+    tot_eps = 0
+    tot_ads = 0
+    tot_saved = 0.0
+    tot_orig = 0.0
+    tot_cost = 0.0
+    tot_stt = 0.0
+    tot_llm = 0.0
+    tot_cut = 0.0
+    tot_in_tok = 0
+    tot_out_tok = 0
+    recent: list[dict[str, Any]] = []
+
+    for ep in processed_eps:
+        ranges = get_ad_ranges(ep)
+        ads_n = len(ranges)
+        saved_s = sum(max(0.0, float(r.get("end", 0)) - float(r.get("start", 0))) for r in ranges)
+        m = get_episode_metrics(ep)
+        cost = float(m.get("cost_usd") or 0.0)
+        stt_s = float(m.get("stt_seconds") or 0.0)
+        cues_s = float(m.get("cues_seconds") or 0.0)
+        llm_s = float(m.get("llm_seconds") or 0.0)
+        cut_s = float(m.get("cut_seconds") or 0.0)
+        proc_s = stt_s + cues_s + llm_s + cut_s
+        in_tok = int(m.get("input_tokens") or 0)
+        out_tok = int(m.get("output_tokens") or 0)
+        orig_s = float(m.get("original_duration_seconds") or 0.0)
+        if orig_s <= 0 and ep.duration_seconds:
+            orig_s = float(ep.duration_seconds) + saved_s
+        ad_pct = round(100.0 * saved_s / orig_s, 1) if orig_s > 0 else 0.0
+
+        tot_eps += 1
+        tot_ads += ads_n
+        tot_saved += saved_s
+        tot_orig += orig_s
+        tot_cost += cost
+        tot_stt += stt_s + cues_s
+        tot_llm += llm_s
+        tot_cut += cut_s
+        tot_in_tok += in_tok
+        tot_out_tok += out_tok
+
+        sh = per_show.get(ep.feed_id)
+        if sh is not None:
+            sh["episodes_processed"] += 1
+            sh["ads_removed"] += ads_n
+            sh["saved_seconds"] += saved_s
+            sh["original_seconds"] += orig_s
+            sh["cost_usd"] += cost
+            sh["processing_seconds"] += proc_s
+            sh["input_tokens"] += in_tok
+            sh["output_tokens"] += out_tok
+
+        if len(recent) < 25:
+            f = feed_by_id.get(ep.feed_id)
+            recent.append(
+                {
+                    "id": ep.id,
+                    "feed_slug": f.slug if f else "",
+                    "feed_title": (f.title or f.slug) if f else "",
+                    "title": ep.title,
+                    "pub_date": ep.pub_date or "",
+                    "updated_at": ep.updated_at,
+                    "ads_count": ads_n,
+                    "saved_seconds": round(saved_s, 1),
+                    "original_seconds": round(orig_s, 1),
+                    "ad_pct": ad_pct,
+                    "cost_usd": round(cost, 6),
+                    "processing_seconds": round(proc_s, 1),
+                    "model": str(m.get("model") or ""),
+                    "service_tier": str(m.get("service_tier") or ""),
+                }
+            )
+
+    shows_list = list(per_show.values())
+    for sh in shows_list:
+        n = sh["episodes_processed"]
+        sh["saved_seconds"] = round(sh["saved_seconds"], 1)
+        sh["original_seconds"] = round(sh["original_seconds"], 1)
+        sh["ad_pct"] = round(100.0 * sh["saved_seconds"] / sh["original_seconds"], 1) if sh["original_seconds"] > 0 else 0.0
+        sh["cost_usd"] = round(sh["cost_usd"], 6)
+        sh["avg_cost_usd"] = round(sh["cost_usd"] / n, 6) if n > 0 else 0.0
+        sh["avg_saved_seconds"] = round(sh["saved_seconds"] / n, 1) if n > 0 else 0.0
+        sh["processing_seconds"] = round(sh["processing_seconds"], 1)
+
+    shows_list.sort(key=lambda s: (-s["saved_seconds"], -s["episodes_processed"], s["title"].lower()))
+
+    return {
+        "totals": {
+            "episodes_processed": tot_eps,
+            "ads_removed": tot_ads,
+            "saved_seconds": round(tot_saved, 1),
+            "original_seconds": round(tot_orig, 1),
+            "ad_pct": round(100.0 * tot_saved / tot_orig, 1) if tot_orig > 0 else 0.0,
+            "cost_usd": round(tot_cost, 6),
+            "avg_cost_usd": round(tot_cost / tot_eps, 6) if tot_eps > 0 else 0.0,
+            "avg_saved_seconds": round(tot_saved / tot_eps, 1) if tot_eps > 0 else 0.0,
+            "stt_seconds": round(tot_stt, 1),
+            "llm_seconds": round(tot_llm, 1),
+            "cut_seconds": round(tot_cut, 1),
+            "total_processing_seconds": round(tot_stt + tot_llm + tot_cut, 1),
+            "input_tokens": tot_in_tok,
+            "output_tokens": tot_out_tok,
+        },
+        "shows": shows_list,
+        "recent": recent,
+    }

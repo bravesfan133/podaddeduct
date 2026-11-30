@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import logging
 import shutil
+import time
 from pathlib import Path
 
 import httpx
@@ -37,12 +38,22 @@ from .feeds import (
 from .process import enqueue_episode, ensure_worker, friendly_error, get_queue_details
 from .secrets import (
     get_app_password,
+    get_feed_token,
     gemini_key_status,
     groq_key_status,
     password_source,
+    rotate_feed_token,
     set_app_password,
     set_gemini_api_key,
     set_groq_api_key,
+    set_webhook_url,
+    webhook_url_status,
+)
+from .webhook import send_test_webhook
+from .tailscale_funnel import (
+    active_base_url as funnel_base_url,
+    ensure_funnel,
+    get_funnel_status,
 )
 
 logger = logging.getLogger("podaddeduct")
@@ -51,12 +62,22 @@ logging.basicConfig(level=logging.INFO)
 from contextlib import asynccontextmanager
 
 
+async def _ensure_funnel_bg() -> None:
+    try:
+        st = await asyncio.to_thread(ensure_funnel, token=get_feed_token(), port=settings.port)
+        if st.active:
+            _feed_cache.clear()
+    except Exception:
+        logger.exception("Tailscale Funnel auto-setup failed")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.init_db()
     await ensure_worker()
-    global _poll_task
+    global _poll_task, _funnel_task
     _poll_task = asyncio.create_task(_poll_loop())
+    _funnel_task = asyncio.create_task(_ensure_funnel_bg())
     try:
         from .stt import backend_status
 
@@ -77,13 +98,33 @@ async def lifespan(_: FastAPI):
     yield
     if _poll_task:
         _poll_task.cancel()
+    if _funnel_task:
+        _funnel_task.cancel()
 
 
 app = FastAPI(title="podaddeduct", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def _funnel_path_isolation(request: Request, call_next):
+    """Defense-in-depth: never expose the Web UI over Tailscale Funnel (.ts.net).
+
+    Only /f/{token}/... routes are reachable via Tailscale Funnel; local LAN/localhost
+    retains full Web UI access with no password required.
+    """
+    raw_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(":")[0].lower()
+    if raw_host.endswith(".ts.net"):
+        path = request.url.path or ""
+        if not path.startswith("/f/"):
+            return PlainTextResponse("Not found", status_code=404)
+    return await call_next(request)
+
+
 app.mount("/static", StaticFiles(directory=str(Path(__file__).parent / "static")), name="static")
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 
 _poll_task: asyncio.Task | None = None
+_funnel_task: asyncio.Task | None = None
 
 
 def configured_public_base() -> str:
@@ -112,6 +153,17 @@ def public_base(request: Request) -> str:
     return settings.resolved_public_base()
 
 
+def overcast_base(request: Request) -> str:
+    """Base URL for secret-token Overcast links: explicit config > active Tailscale Funnel > LAN."""
+    conf = configured_public_base()
+    if conf:
+        return conf
+    ts_url = funnel_base_url()
+    if ts_url:
+        return ts_url
+    return public_base(request)
+
+
 def _feed_artwork(parsed) -> str:
     try:
         if parsed.feed.get("image", {}).get("href"):
@@ -125,21 +177,31 @@ def _feed_artwork(parsed) -> str:
 
 # Rendered-feed cache: podcast apps poll aggressively. Local SQLite generation
 # is already fast; a short TTL avoids rebuilding identical XML on every hit.
-_feed_cache: dict[tuple[str, str], tuple[float, bytes]] = {}
+_feed_cache: dict[tuple[str, str, str], tuple[float, bytes]] = {}
 _FEED_TTL = 60.0
 
 
-async def render_feed_response(feed: db.Feed, request: Request) -> Response:
+def _valid_feed_token(token: str) -> bool:
+    expected = get_feed_token()
+    return bool(token and expected and hmac.compare_digest(token, expected))
+
+
+async def render_feed_response(
+    feed: db.Feed,
+    request: Request,
+    *,
+    feed_token: str | None = None,
+) -> Response:
     """Serve a custom RSS feed from local SQLite — no upstream I/O.
 
     Every Ready episode is listed (capped by feed_item_limit). Enclosures
-    always point at /audio/{id}. GUIDs are namespaced to this app so Overcast
-    does not merge them with the publisher's original show.
+    always point at our server (never raw upstream URLs). GUIDs are namespaced
+    to this app so Overcast does not merge them with the publisher's original show.
     """
     import time
 
-    base = public_base(request)
-    cache_key = (feed.slug, base)
+    base = overcast_base(request) if feed_token else public_base(request)
+    cache_key = (feed.slug, base, feed_token or "")
     hit = _feed_cache.get(cache_key)
     if hit and time.monotonic() - hit[0] < _FEED_TTL:
         return Response(
@@ -155,7 +217,7 @@ async def render_feed_response(feed: db.Feed, request: Request) -> Response:
         e for e in db.list_episodes(feed.id)
         if e.status in {"ready", "manual"}
     ][: max(1, limit)]
-    xml = generate_custom_feed_xml(feed, episodes, base)
+    xml = generate_custom_feed_xml(feed, episodes, base, feed_token=feed_token)
     content = xml.encode("utf-8")
     _feed_cache[cache_key] = (time.monotonic(), content)
     return Response(
@@ -177,7 +239,7 @@ async def sync_feed_episodes(
         db.update_feed_title(feed.id, title)
         feed = db.get_feed(feed.id) or feed
     art = _feed_artwork(parsed)
-    if art and art != (feed.artwork_url or ""):
+    if art and not (feed.artwork_url or "").strip():
         db.update_feed_artwork(feed.id, art)
 
     channel_desc = " ".join(str(parsed.feed.get("description") or "").split())
@@ -222,23 +284,27 @@ async def sync_feed_episodes(
                 "description": str(summary),
             }
         )
+    existing_guids = {e.guid for e in db.list_episodes(feed.id)}
     episodes = db.upsert_episodes_batch(feed.id, items)
 
     fs = db.get_feed_settings(feed)
     # Per-show toggle is the single auto-prepare control.
     auto_on = bool(fs.get("auto_download", True))
-    should_queue = queue_recent or (autodl and auto_on)
-    if should_queue and episodes:
-        # Only the newest unprepared episode(s) — never the whole back-catalog.
-        # Older episodes wait for an explicit Prepare tap (web UI or player).
-        if queue_count is None:
-            queue_count = 1 if (autodl and not queue_recent) else db.runtime_int("process_recent", minimum=1, maximum=20)
-        target = episodes[: max(1, queue_count)]
-        for ep in target:
+    if queue_recent and episodes:
+        # Explicit caller request to queue newest episodes.
+        count = queue_count if queue_count is not None else db.runtime_int("process_recent", minimum=1, maximum=20)
+        for ep in episodes[: max(1, count)]:
             fresh = db.get_episode(ep.id)
-            if not fresh:
-                continue
-            if fresh.status in {"pending", "error"} and not db.served_audio_path(fresh):
+            if fresh and fresh.status in {"pending", "error"} and not db.served_audio_path(fresh):
+                await enqueue_episode(fresh.id)
+    elif autodl and auto_on and existing_guids and episodes:
+        # Only auto-download genuinely NEW episodes posted after the show was added.
+        # Already-existing episodes stay Unprocessed until the user clicks Prepare.
+        new_eps = [ep for ep in episodes if ep.guid not in existing_guids]
+        count = queue_count if queue_count is not None else max(1, len(new_eps))
+        for ep in new_eps[: max(1, count)]:
+            fresh = db.get_episode(ep.id)
+            if fresh and fresh.status in {"pending", "error"} and not db.served_audio_path(fresh):
                 await enqueue_episode(fresh.id)
     return episodes
 
@@ -264,10 +330,11 @@ async def get_or_create_feed(upstream_url: str, artwork: str = "") -> db.Feed:
     if art:
         db.update_feed_artwork(feed.id, art)
         feed = db.get_feed(feed.id) or feed
-    # Prepare the latest episode right away so the first play is fast.
-    # Just one: the rest wait for an explicit Prepare tap (disk stays small).
+    # Import existing episodes (metadata only) without auto-downloading them.
+    # The user can click Prepare on any existing episode; genuinely new episodes
+    # posted from this point forward will auto-process on subsequent polls.
     try:
-        await sync_feed_episodes(feed, queue_recent=True, queue_count=1)
+        await sync_feed_episodes(feed, queue_recent=False, autodl=False)
     except Exception:
         logger.exception("Initial sync failed for %s", upstream_url)
     return feed
@@ -289,6 +356,8 @@ async def _poll_loop() -> None:
                     await sync_feed_episodes(feed, queue_recent=False, autodl=True)
                 except Exception:
                     logger.exception("Poll failed for %s", feed.slug)
+            if not get_funnel_status().active:
+                await _ensure_funnel_bg()
             try:
                 from .retain import run_janitor
 
@@ -388,11 +457,17 @@ async def home(request: Request) -> HTMLResponse:
             }
         )
     stats = db.storage_stats()
+    base = overcast_base(request)
+    token = get_feed_token()
+    for c in cards:
+        c["overcast_url"] = f"{base}/f/{token}/feeds/{c['feed'].slug}.xml"
     return templates.TemplateResponse(
         request,
         "index.html",
         {
-            "public_base": public_base(request),
+            "public_base": base,
+            "feed_token": token,
+            "funnel": get_funnel_status(),
             "cards": cards,
             "storage": stats,
             "storage_pct": round(100 * stats["bytes"] / max(1, stats["limit_bytes"]), 1),
@@ -413,7 +488,13 @@ async def settings_page(request: Request) -> HTMLResponse:
         "min_ad_seconds": db.runtime_float("min_ad_seconds", minimum=1.0, maximum=300.0),
         "silence_snap_window": db.runtime_float("silence_snap_window", minimum=0.0, maximum=10.0),
         "delete_original_after_cut": db.runtime_bool("delete_original_after_cut"),
-        "gemini_model": db.runtime_str("gemini_model") or "gemini-3.5-flash",
+        "gemini_model": db.runtime_str("gemini_model") or settings.gemini_model,
+        "gemini_thinking_level": db.runtime_str("gemini_thinking_level") or settings.gemini_thinking_level,
+        "gemini_service_tier": db.runtime_str("gemini_service_tier") or settings.gemini_service_tier,
+        "crossfade_ms": db.runtime_float("crossfade_ms", minimum=0.0, maximum=1000.0),
+        "loudnorm_enabled": db.runtime_bool("loudnorm_enabled"),
+        "loudnorm_mode": db.runtime_str("loudnorm_mode") or settings.loudnorm_mode,
+        "target_lufs": db.runtime_float("target_lufs", minimum=-30.0, maximum=-5.0) or settings.target_lufs,
         "stt_python": db.runtime_str("stt_python"),
         "stt_sidecar": db.runtime_str("stt_sidecar"),
         "stt_model": db.runtime_str("stt_model"),
@@ -424,13 +505,16 @@ async def settings_page(request: Request) -> HTMLResponse:
         request,
         "settings.html",
         {
-            "public_base": public_base(request),
+            "public_base": overcast_base(request),
+            "feed_token": get_feed_token(),
+            "funnel": get_funnel_status(),
             "storage": stats,
             "storage_pct": round(100 * stats["bytes"] / max(1, stats["limit_bytes"]), 1),
             "global_settings": db.get_global_settings(),
             "effective": eff,
             "gemini": gemini_key_status(),
             "groq": groq_key_status(),
+            "webhook": webhook_url_status(),
             "vaapi": vaapi_available(),
             "password_set": bool(get_app_password()),
             "password_source": password_source(),
@@ -486,6 +570,7 @@ async def api_health(request: Request) -> JSONResponse:
         "ok": bool(stt["ok"]),
         "stt": stt,
         "vaapi": vaapi,
+        "funnel": get_funnel_status().to_dict(),
         "queue_depth": queue_depth(),
         "worker": worker_state(),
         "disk": disk,
@@ -590,6 +675,42 @@ async def save_groq_key(
     return RedirectResponse("/settings?saved=groq", status_code=303)
 
 
+@app.post("/settings/webhook")
+async def save_webhook_url(
+    request: Request,
+    webhook_url: str = Form(""),
+    clear: str = Form(""),
+) -> RedirectResponse:
+    if not _authed(request):
+        return RedirectResponse("/login", status_code=303)
+    if clear:
+        set_webhook_url(None)
+        return RedirectResponse("/settings?saved=webhook-off", status_code=303)
+    cleaned = webhook_url.strip()
+    if cleaned and not cleaned.startswith(("http://", "https://")):
+        from urllib.parse import quote as _quote_wh
+
+        return RedirectResponse(
+            "/settings?err=" + _quote_wh("Webhook URL must start with http:// or https://."),
+            status_code=303,
+        )
+    set_webhook_url(cleaned or None)
+    return RedirectResponse("/settings?saved=" + ("webhook" if cleaned else "webhook-off"), status_code=303)
+
+
+@app.post("/api/webhook-test")
+async def api_webhook_test(request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    url = str((body or {}).get("url") or "").strip() or None
+    ok, detail = await asyncio.to_thread(send_test_webhook, url)
+    return JSONResponse({"ok": ok, "detail": detail, "error": None if ok else detail})
+
+
 @app.get("/api/gemini-status")
 async def api_gemini_status(request: Request) -> JSONResponse:
     if not _authed(request):
@@ -634,11 +755,17 @@ async def save_global_settings(request: Request) -> RedirectResponse:
 
     for k in ("max_cache_gb", "keep_last_n", "delete_after_days", "poll_minutes",
               "process_recent", "feed_item_limit", "min_ad_seconds",
-              "silence_snap_window"):
-        num(k, minimum=0.1 if k in {"max_cache_gb", "min_ad_seconds", "silence_snap_window"} else 1,
-            maximum=500 if k == "feed_item_limit" else 1440 if k == "poll_minutes" else 365 if k == "delete_after_days" else 50)
+              "silence_snap_window", "crossfade_ms", "target_lufs"):
+        if k == "target_lufs":
+            num(k, minimum=-30.0, maximum=-5.0)
+        elif k == "crossfade_ms":
+            num(k, minimum=0.0, maximum=1000.0)
+        else:
+            num(k, minimum=0.1 if k in {"max_cache_gb", "min_ad_seconds", "silence_snap_window"} else 1,
+                maximum=500 if k == "feed_item_limit" else 1440 if k == "poll_minutes" else 365 if k == "delete_after_days" else 50)
 
-    for k in ("gemini_model", "stt_python", "stt_sidecar", "stt_model"):
+    for k in ("gemini_model", "gemini_thinking_level", "gemini_service_tier", "loudnorm_mode",
+              "stt_python", "stt_sidecar", "stt_model"):
         raw = form.get(k)
         if raw not in (None, ""):
             updates[k] = str(raw).strip()
@@ -674,10 +801,10 @@ async def save_global_settings(request: Request) -> RedirectResponse:
     elif form.get("public_base_url") == "":
         updates["public_base_url"] = ""
 
-    for k in ("delete_original_after_cut",):
+    for k in ("delete_original_after_cut", "loudnorm_enabled"):
         if k in form:
             updates[k] = "true" if str(form.get(k)).lower() in {"1", "on", "true"} else "false"
-        elif form.get("settings_form"):
+        elif form.get("settings_form") and (k == "delete_original_after_cut" or "loudnorm_present" in form):
             updates[k] = "false"
 
     if updates:
@@ -713,19 +840,77 @@ async def save_app_password(request: Request) -> RedirectResponse:
     return RedirectResponse("/settings?saved=password", status_code=303)
 
 
+@app.post("/settings/rotate-token")
+async def rotate_token_route(request: Request) -> RedirectResponse:
+    if not _authed(request):
+        return RedirectResponse("/login", status_code=303)
+    new_token = rotate_feed_token()
+    _feed_cache.clear()
+    await asyncio.to_thread(ensure_funnel, token=new_token, port=settings.port)
+    return RedirectResponse("/settings?saved=token", status_code=303)
+
+
+@app.post("/settings/funnel-connect")
+async def funnel_connect_route(request: Request) -> RedirectResponse:
+    if not _authed(request):
+        return RedirectResponse("/login", status_code=303)
+    st = await asyncio.to_thread(ensure_funnel, token=get_feed_token(), port=settings.port)
+    if st.active:
+        _feed_cache.clear()
+    ref = request.headers.get("referer") or "/settings"
+    from urllib.parse import urlparse as _up
+    dest_path = _up(ref).path or "/settings"
+    if dest_path not in {"/", "/settings"} and not dest_path.startswith("/shows/"):
+        dest_path = "/settings"
+    return RedirectResponse(dest_path + ("?saved=funnel" if st.active else ""), status_code=303)
+
+
 @app.post("/api/gemini-test")
 async def api_gemini_test(request: Request) -> JSONResponse:
-    """Test Gemini ad detection with the configured key/model."""
+    """Test Gemini ad detection with the configured key/model via google-genai."""
     if not _authed(request):
         raise HTTPException(401, "Sign in first.")
+    import time
+
     try:
         body = await request.json()
     except Exception:
         body = {}
-    model = str((body or {}).get("model") or "")
-    from .seed import test_gemini_connection
+    model = str((body or {}).get("model") or db.runtime_str("gemini_model") or settings.gemini_model).strip()
+    tier = (db.runtime_str("gemini_service_tier") or settings.gemini_service_tier).strip().lower()
+    from .secrets import get_gemini_api_key
 
-    return JSONResponse(test_gemini_connection(model or None))
+    key = get_gemini_api_key()
+    if not key:
+        return JSONResponse({"ok": False, "provider": "gemini", "model": model, "error": "No Gemini API key configured."})
+    t0 = time.monotonic()
+    try:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=key)
+        cfg_kw: dict = {"temperature": 0.0}
+        if tier and tier != "standard":
+            cfg_kw["service_tier"] = tier
+        resp = client.models.generate_content(
+            model=model,
+            contents="Reply OK",
+            config=types.GenerateContentConfig(**cfg_kw),
+        )
+        ms = int(round((time.monotonic() - t0) * 1000))
+        return JSONResponse({"ok": True, "provider": "gemini", "tier": tier, "model": model, "ms": ms, "text": (resp.text or "").strip()[:40]})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "provider": "gemini", "model": model, "error": str(exc)[:300]})
+
+
+@app.get("/f/{token}/feeds/{slug}.xml")
+async def token_feed_xml(token: str, slug: str, request: Request) -> Response:
+    if not _valid_feed_token(token):
+        raise HTTPException(404, "Not found")
+    feed = db.get_feed_by_slug(slug)
+    if not feed:
+        raise HTTPException(404, "Show not found")
+    return await render_feed_response(feed, request, feed_token=token)
 
 
 @app.get("/feeds/{slug}.xml")
@@ -737,6 +922,18 @@ async def feed_xml(slug: str, request: Request) -> Response:
 
 
 SHOW_PAGE_SIZE = 50
+
+
+def _is_new_episode(ep: db.Episode, latest_id: int | None, now: float) -> bool:
+    """Only mark an unprocessed episode as 'New' if it is genuinely recent."""
+    if not ep.pub_ts:
+        return False
+    age = now - float(ep.pub_ts)
+    if age <= 48 * 3600:
+        return True
+    if latest_id is not None and ep.id == latest_id and age <= 7 * 86400:
+        return True
+    return False
 
 
 def _show_page(feed: db.Feed, request: Request) -> HTMLResponse:
@@ -754,6 +951,9 @@ def _show_page(feed: db.Feed, request: Request) -> HTMLResponse:
     episodes = db.list_episodes_page(
         feed.id, offset=offset, limit=SHOW_PAGE_SIZE, status_filter=status_filter
     )
+    latest_eps = db.list_episodes_page(feed.id, offset=0, limit=1, status_filter="all")
+    latest_id = latest_eps[0].id if latest_eps else None
+    now = time.time()
     rows = []
     for e in episodes:
         ranges = db.get_ad_ranges(e)
@@ -761,7 +961,15 @@ def _show_page(feed: db.Feed, request: Request) -> HTMLResponse:
         remaining = None
         if e.duration_seconds and saved:
             remaining = max(0.0, float(e.duration_seconds) - saved)
-        rows.append({"ep": e, "ads": len(ranges), "saved": saved, "remaining": remaining})
+        rows.append(
+            {
+                "ep": e,
+                "ads": len(ranges),
+                "saved": saved,
+                "remaining": remaining,
+                "is_new": _is_new_episode(e, latest_id, now),
+            }
+        )
     return templates.TemplateResponse(
         request,
         "feed.html",
@@ -777,8 +985,10 @@ def _show_page(feed: db.Feed, request: Request) -> HTMLResponse:
             "total_pages": total_pages,
             "status_filter": status_filter,
             "page_size": SHOW_PAGE_SIZE,
-            "public_base": public_base(request),
-            "player_url": f"{public_base(request)}/feeds/{feed.slug}.xml",
+            "public_base": overcast_base(request),
+            "player_url": f"{overcast_base(request)}/f/{get_feed_token()}/feeds/{feed.slug}.xml",
+            "local_feed_url": f"{public_base(request)}/feeds/{feed.slug}.xml",
+            "funnel": get_funnel_status(),
             "queue": get_queue_details(),
         },
     )
@@ -817,6 +1027,10 @@ async def save_show_settings(slug: str, request: Request) -> RedirectResponse:
         updates["auto_download"] = str(form.get("auto_download")).lower() in {"1", "on", "true"}
     elif form.get("settings_form"):
         updates["auto_download"] = False
+    if "loudnorm" in form:
+        updates["loudnorm"] = str(form.get("loudnorm")).lower() in {"1", "on", "true"}
+    elif form.get("settings_form") and "loudnorm_present" in form:
+        updates["loudnorm"] = False
     if form.get("keep_last") in (None, ""):
         # Empty = inherit the global number.
         updates["keep_last"] = None
@@ -901,7 +1115,7 @@ async def refresh_show(slug: str, request: Request) -> RedirectResponse:
     if not feed:
         raise HTTPException(404, "Show not found")
     try:
-        await sync_feed_episodes(feed, queue_recent=True)
+        await sync_feed_episodes(feed, queue_recent=False, autodl=True)
     except Exception as exc:
         raise HTTPException(502, f"Couldn't reach the publisher's feed: {exc}") from exc
     return RedirectResponse(f"/shows/{slug}", status_code=303)
@@ -953,11 +1167,15 @@ async def episode_page(episode_id: int, request: Request) -> HTMLResponse:
             transcript_source = cached.get("source") or "local"
     except Exception:
         transcript_source = None
+    latest_eps = db.list_episodes_page(ep.feed_id, offset=0, limit=1, status_filter="all")
+    latest_id = latest_eps[0].id if latest_eps else None
+    is_new = _is_new_episode(ep, latest_id, time.time())
     return templates.TemplateResponse(
         request,
         "episode.html",
         {
             "episode": ep,
+            "is_new": is_new,
             "feed": feed,
             "ranges": ranges,
             "ranges_text": "\n".join(f"{r['start']}-{r['end']}" for r in ranges),
@@ -967,7 +1185,7 @@ async def episode_page(episode_id: int, request: Request) -> HTMLResponse:
             "detection_note": detection_note,
             "public_base": public_base(request),
             "gemini": gemini_key_status(),
-            "gemini_model": db.runtime_str("gemini_model") or "gemini-3.5-flash",
+            "gemini_model": db.runtime_str("gemini_model") or "gemini-3.5-flash-lite",
             "key_saved": request.query_params.get("key_saved"),
             "has_clean": db.has_clean_audio(ep),
             "has_audio": bool(db.served_audio_path(ep)),
@@ -1038,27 +1256,24 @@ async def save_ranges(
     return RedirectResponse(f"/episodes/{episode_id}", status_code=303)
 
 
-@app.api_route("/audio/{episode_id}", methods=["GET", "HEAD"])
-async def audio(episode_id: int, request: Request) -> Response:
-    """Serve cleaned audio when ready; otherwise fall back to the publisher file.
+async def _serve_episode_audio(episode_id: int, request: Request) -> Response:
+    """Serve cleaned audio strictly — never fall back to raw ad-filled publisher audio.
 
-    - HEAD: report upstream headers only, queue nothing (feed refreshes).
-    - GET with a clean file: serve it (206 range support via FileResponse).
-    - GET with a finished original and nothing to cut (no ads found): serve
-      the original.
-    - GET otherwise: queue at the front and 302-redirect to the publisher
-      enclosure so podcast apps (esp. Overcast) never see a failed download
-      and brand the episode "DELETED BY PUBLISHER". The next play after
-      cleaning finishes gets the ad-free file.
+    - HEAD: report cleaned file headers if ready, else 503 Retry-After: 45.
+    - GET when ready: serve cleaned MP3 (206 Range requests via FileResponse).
+    - GET when not ready: queue at priority=True and return 503 Retry-After: 45
+      so Overcast retries cleanly once processing finishes.
     """
     ep = db.get_episode(episode_id)
     if not ep:
         raise HTTPException(404, "Episode not found")
 
+    has_clean = bool(ep.clean_audio_path and Path(ep.clean_audio_path).exists())
+    served = db.served_audio_path(ep)
+    finished = ep.status in {"ready", "manual"}
+
     if request.method == "HEAD":
-        # Prefer clean/served file headers so players see updated length/ETag after recut.
-        served = db.served_audio_path(ep)
-        if served and served.exists():
+        if served and served.exists() and (has_clean or finished):
             try:
                 st = served.stat()
                 from email.utils import formatdate
@@ -1073,23 +1288,12 @@ async def audio(episode_id: int, request: Request) -> Response:
                 return Response(status_code=200, headers=headers)
             except OSError:
                 pass
-        try:
-            async with httpx.AsyncClient(
-                timeout=30.0, follow_redirects=True,
-                headers={"User-Agent": settings.user_agent},
-            ) as client:
-                resp = await client.head(ep.enclosure_url)
-                headers = {}
-                for k in ("content-type", "content-length", "accept-ranges"):
-                    if resp.headers.get(k):
-                        headers[k] = resp.headers[k]
-                return Response(status_code=200, headers=headers)
-        except Exception:
-            return Response(status_code=200, headers={"content-type": "audio/mpeg"})
+        return Response(
+            status_code=503,
+            headers={"Retry-After": "45", "content-type": "text/plain"},
+            content="Episode not yet cleaned; retry shortly.",
+        )
 
-    has_clean = bool(ep.clean_audio_path and Path(ep.clean_audio_path).exists())
-    served = db.served_audio_path(ep)
-    finished = ep.status in {"ready", "manual"}
     if served and (has_clean or finished):
         db.touch_served(episode_id)
         try:
@@ -1100,10 +1304,53 @@ async def audio(episode_id: int, request: Request) -> Response:
             pass
         return FileResponse(served, media_type="audio/mpeg", filename=f"{episode_id}.mp3")
 
-    # Not clean yet: jump the queue and play the publisher file meanwhile.
-    # Overcast treats 503/404 as "DELETED BY PUBLISHER"; a 302 never does.
     await enqueue_episode(episode_id, priority=True)
-    return RedirectResponse(ep.enclosure_url, status_code=302)
+    return Response(
+        status_code=503,
+        headers={"Retry-After": "45", "content-type": "text/plain"},
+        content="Episode queued for ad removal; retry shortly.",
+    )
+
+
+def _serve_placeholder_mp3(request: Request) -> Response:
+    ph = Path(__file__).parent / "static" / "placeholder.mp3"
+    if not ph.exists():
+        raise HTTPException(404, "Placeholder audio missing")
+    if request.method == "HEAD":
+        st = ph.stat()
+        return Response(
+            status_code=200,
+            headers={
+                "content-type": "audio/mpeg",
+                "content-length": str(st.st_size),
+                "accept-ranges": "bytes",
+            },
+        )
+    return FileResponse(ph, media_type="audio/mpeg", filename="placeholder.mp3")
+
+
+@app.api_route("/f/{token}/placeholder.mp3", methods=["GET", "HEAD"])
+async def token_placeholder_mp3(token: str, request: Request) -> Response:
+    if not _valid_feed_token(token):
+        raise HTTPException(404, "Not found")
+    return _serve_placeholder_mp3(request)
+
+
+@app.api_route("/placeholder.mp3", methods=["GET", "HEAD"])
+async def placeholder_mp3(request: Request) -> Response:
+    return _serve_placeholder_mp3(request)
+
+
+@app.api_route("/f/{token}/audio/{episode_id}", methods=["GET", "HEAD"])
+async def token_audio(token: str, episode_id: int, request: Request) -> Response:
+    if not _valid_feed_token(token):
+        raise HTTPException(404, "Not found")
+    return await _serve_episode_audio(episode_id, request)
+
+
+@app.api_route("/audio/{episode_id}", methods=["GET", "HEAD"])
+async def audio(episode_id: int, request: Request) -> Response:
+    return await _serve_episode_audio(episode_id, request)
 
 
 @app.get("/chapters/{episode_id}.json")
@@ -1156,3 +1403,276 @@ async def import_opml(request: Request, file: UploadFile) -> RedirectResponse:
         except Exception:
             logger.exception("OPML import failed for %s", u)
     return RedirectResponse("/", status_code=303)
+
+
+
+# --- Agent / Automation JSON API (LAN-only; blocked over Tailscale Funnel) ---
+
+def _show_dict(feed: db.Feed, request: Request) -> dict:
+    stats = db.feed_card_stats(feed.id)
+    fs = db.get_feed_settings(feed)
+    base = overcast_base(request)
+    token = get_feed_token()
+    return {
+        "id": feed.id,
+        "slug": feed.slug,
+        "title": feed.title or feed.slug,
+        "upstream_url": feed.upstream_url,
+        "artwork_url": feed.artwork_url or "",
+        "overcast_url": f"{base}/f/{token}/feeds/{feed.slug}.xml",
+        "total_episodes": stats["total"],
+        "ready_episodes": stats["ready"],
+        "working_episodes": stats["working"],
+        "auto_download": bool(fs.get("auto_download", True)),
+        "loudnorm": bool(fs.get("loudnorm", True)),
+    }
+
+
+def _episode_dict(ep: db.Episode) -> dict:
+    ranges = db.get_ad_ranges(ep)
+    saved = round(sum(max(0.0, r["end"] - r["start"]) for r in ranges), 1) if ranges else 0.0
+    return {
+        "id": ep.id,
+        "feed_id": ep.feed_id,
+        "title": ep.title,
+        "pub_date": ep.pub_date,
+        "status": ep.status,
+        "duration_seconds": ep.duration_seconds,
+        "ads_count": len(ranges),
+        "saved_seconds": saved,
+        "has_clean": db.has_clean_audio(ep),
+        "error": ep.error,
+    }
+
+
+@app.get("/api/status")
+async def api_status(request: Request) -> JSONResponse:
+    """All-in-one status snapshot for agents and automation."""
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    from .stt import backend_status
+
+    stt = backend_status()
+    stats = db.storage_stats()
+    return JSONResponse(
+        {
+            "ok": bool(stt["ok"]),
+            "stt": stt,
+            "funnel": get_funnel_status().to_dict(),
+            "queue": get_queue_details(),
+            "shows_count": len(db.list_feeds()),
+            "storage": {
+                "used_gb": round(stats["bytes"] / 1024**3, 2),
+                "limit_gb": round(stats["limit_bytes"] / 1024**3, 2),
+                "pct": round(100 * stats["bytes"] / max(1, stats["limit_bytes"]), 1),
+            },
+        }
+    )
+
+
+@app.get("/api/shows")
+async def api_list_shows(request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    feeds = db.list_feeds()
+    return JSONResponse({"shows": [_show_dict(f, request) for f in feeds]})
+
+
+@app.post("/api/shows")
+async def api_add_show(request: Request) -> JSONResponse:
+    """Add a podcast by `name` (Apple Podcasts search) or `url` (RSS URL).
+
+    Body JSON:
+      - name: str (optional if url provided)
+      - url: str (optional if name provided)
+      - process_latest: bool (default False)
+      - process_count: int (default 0; overrides process_latest if > 0)
+      - auto_download: bool | None (optional per-show override)
+    """
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(400, "Invalid JSON body.") from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, "JSON object required.")
+
+    name = str(body.get("name") or "").strip()
+    url = str(body.get("url") or body.get("feed_url") or body.get("upstream_url") or "").strip()
+    artwork = str(body.get("artwork") or "").strip()
+
+    if not url:
+        if not name:
+            raise HTTPException(400, "Provide either 'name' or 'url'.")
+        from .search import search_podcasts
+
+        matches = await search_podcasts(name, limit=5)
+        if not matches:
+            raise HTTPException(404, f"No podcast found matching '{name}'.")
+        best = matches[0]
+        url = str(best["feed_url"]).strip()
+        artwork = artwork or str(best.get("artwork") or "").strip()
+
+    if not url.startswith(("http://", "https://")):
+        raise HTTPException(400, "Feed URL must start with http:// or https://")
+
+    already_existed = db.get_feed_by_upstream(url) is not None
+    feed = await get_or_create_feed(url, artwork=artwork)
+
+    if "auto_download" in body and body["auto_download"] is not None:
+        db.update_feed_settings(feed.id, {"auto_download": bool(body["auto_download"])})
+        feed = db.get_feed(feed.id) or feed
+
+    process_latest = bool(body.get("process_latest", False))
+    try:
+        process_count = int(body.get("process_count") or 0)
+    except (TypeError, ValueError):
+        process_count = 0
+    if process_latest and process_count <= 0:
+        process_count = 1
+
+    queued_ids: list[int] = []
+    if process_count > 0:
+        for ep in db.list_episodes(feed.id):
+            if len(queued_ids) >= min(20, process_count):
+                break
+            fresh = db.get_episode(ep.id)
+            if not fresh or fresh.status not in {"pending", "error"} or db.served_audio_path(fresh):
+                continue
+            if await enqueue_episode(fresh.id):
+                queued_ids.append(fresh.id)
+
+    return JSONResponse(
+        {
+            "ok": True,
+            "already_existed": already_existed,
+            "show": _show_dict(feed, request),
+            "queued_episode_ids": queued_ids,
+        },
+        status_code=200 if already_existed else 201,
+    )
+
+
+@app.get("/api/shows/{slug}/episodes")
+async def api_show_episodes(
+    slug: str,
+    request: Request,
+    limit: int = 20,
+    status: str = "all",
+) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    feed = db.get_feed_by_slug(slug)
+    if not feed:
+        raise HTTPException(404, "Show not found")
+    st_filter = status if status in {"all", "ready", "pending"} else "all"
+    eps = db.list_episodes_page(feed.id, offset=0, limit=max(1, min(100, limit)), status_filter=st_filter)
+    return JSONResponse(
+        {
+            "show": _show_dict(feed, request),
+            "episodes": [_episode_dict(e) for e in eps],
+        }
+    )
+
+
+@app.post("/api/shows/{slug}/refresh")
+async def api_refresh_show(slug: str, request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    feed = db.get_feed_by_slug(slug)
+    if not feed:
+        raise HTTPException(404, "Show not found")
+    eps = await sync_feed_episodes(feed, queue_recent=False, autodl=True)
+    return JSONResponse({"ok": True, "slug": slug, "total_episodes": len(eps)})
+
+
+@app.post("/api/shows/{slug}/prepare")
+async def api_prepare_show(slug: str, request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    feed = db.get_feed_by_slug(slug)
+    if not feed:
+        raise HTTPException(404, "Show not found")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    try:
+        n = max(1, min(20, int((body or {}).get("n", 1))))
+    except (TypeError, ValueError):
+        n = 1
+    queued_ids: list[int] = []
+    for ep in db.list_episodes(feed.id):
+        if len(queued_ids) >= n:
+            break
+        fresh = db.get_episode(ep.id)
+        if not fresh or fresh.status not in {"pending", "error"} or db.served_audio_path(fresh):
+            continue
+        if await enqueue_episode(fresh.id):
+            queued_ids.append(fresh.id)
+    return JSONResponse({"ok": True, "slug": slug, "queued_episode_ids": queued_ids})
+
+
+@app.delete("/api/shows/{slug}")
+async def api_delete_show(slug: str, request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    feed = db.get_feed_by_slug(slug)
+    if not feed:
+        raise HTTPException(404, "Show not found")
+    db.delete_feed(feed.id)
+    _feed_cache.clear()
+    return JSONResponse({"ok": True, "deleted": slug})
+
+
+@app.post("/api/episodes/{episode_id}/prepare")
+async def api_prepare_episode(episode_id: int, request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    ep = db.get_episode(episode_id)
+    if not ep:
+        raise HTTPException(404, "Episode not found")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    recheck = bool((body or {}).get("recheck", False))
+    queued = await enqueue_episode(episode_id, reseed=recheck, priority=True)
+    return JSONResponse({"ok": True, "episode_id": episode_id, "queued": queued, "recheck": recheck})
+
+
+
+def _fmt_dur(seconds: float) -> str:
+    s = max(0, int(round(float(seconds or 0))))
+    if s < 60:
+        return f"{s}s"
+    m, rem = divmod(s, 60)
+    if m < 60:
+        return f"{m}m {rem:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m"
+
+
+@app.get("/stats", response_class=HTMLResponse)
+async def stats_page(request: Request) -> HTMLResponse:
+    if not _authed(request):
+        return RedirectResponse("/login", status_code=303)  # type: ignore[return-value]
+    data = db.compute_statistics()
+    return templates.TemplateResponse(
+        request,
+        "stats.html",
+        {
+            "totals": data["totals"],
+            "shows": data["shows"],
+            "recent": data["recent"],
+            "fmt_dur": _fmt_dur,
+        },
+    )
+
+
+@app.get("/api/stats")
+async def api_stats(request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    return JSONResponse(db.compute_statistics())

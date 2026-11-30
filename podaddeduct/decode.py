@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import subprocess
 import time
@@ -12,14 +13,37 @@ logger = logging.getLogger("podaddeduct.decode")
 # Probe vainfo once (or every VAAPI_TTL_S). Page views must never spawn it.
 VAAPI_TTL_S = 600.0
 _vaapi_cache: tuple[float, bool] | None = None
+_EXTRA_MEDIA_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin")
+
+
+def _which_media_tool(name: str) -> str | None:
+    """Locate a media CLI on PATH, falling back to Homebrew/local bin dirs."""
+    found = shutil.which(name)
+    if found:
+        return found
+    for bindir in _EXTRA_MEDIA_BIN_DIRS:
+        candidate = Path(bindir) / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    return None
+
+
+def subprocess_env_with_homebrew(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    """Return an env dict with Homebrew bin directories prepended to PATH."""
+    env = dict(os.environ if base_env is None else base_env)
+    parts = [p for p in (env.get("PATH") or "").split(os.pathsep) if p]
+    additions = [d for d in _EXTRA_MEDIA_BIN_DIRS if Path(d).is_dir() and d not in parts]
+    if additions:
+        env["PATH"] = os.pathsep.join(additions + parts)
+    return env
 
 
 def find_ffprobe() -> str | None:
-    return shutil.which("ffprobe")
+    return _which_media_tool("ffprobe")
 
 
 def find_ffmpeg() -> str | None:
-    return shutil.which("ffmpeg")
+    return _which_media_tool("ffmpeg")
 
 
 def probe_duration(path: str | Path) -> float:

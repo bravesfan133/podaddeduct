@@ -1,5 +1,8 @@
 .venv/
 .venv-stt/
+.venv-adtagger/
+.vendor/
+bench_results/
 __pycache__/
 *.pyc
 .data/
@@ -9,10 +12,4 @@ data/
 *.egg-info/
 dist/
 build/
-__pycache__/
-*.pyc
-.data/
-data/
-.env
-*.egg-info/
-.pytest_cache/
+

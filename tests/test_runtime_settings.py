@@ -19,9 +19,9 @@ def test_migrate_opencode_to_gemini(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
     db.set_global_settings({"gemini_model": "opencode/nemotron-3-ultra-free"})
     with db.connect() as conn:
-        conn.execute("DELETE FROM kv WHERE key = ?", ("_migrated_gemini_detector_v2",))
+        conn.execute("DELETE FROM kv WHERE key = ?", ("_migrated_gemini_detector_v3",))
     db.init_db()
-    assert db.runtime_str("gemini_model") == "gemini-3.5-flash"
+    assert db.runtime_str("gemini_model") == "gemini-3.5-flash-lite"
 
 
 def test_kv_overrides_env_default(tmp_path, monkeypatch):
@@ -130,12 +130,16 @@ def test_password_set_change_remove(tmp_path, monkeypatch):
 
 def test_ad_detection_test_defaults_to_gemini(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
-    from podaddeduct import seed as seed_mod
+    from types import SimpleNamespace
+    from podaddeduct import secrets as sec_mod
     from podaddeduct.app import app
 
+    fake_client = SimpleNamespace(
+        models=SimpleNamespace(generate_content=lambda **kw: SimpleNamespace(text="OK"))
+    )
     with (
-        patch.object(seed_mod, "resolve_gemini_api_key", return_value="AIza-test"),
-        patch.object(seed_mod, "_gemini_generate", return_value='{"ads": []}'),
+        patch.object(sec_mod, "get_gemini_api_key", return_value="AIza-test"),
+        patch("google.genai.Client", return_value=fake_client),
         TestClient(app) as client,
     ):
         r = client.post("/api/gemini-test", json={})
@@ -147,15 +151,15 @@ def test_ad_detection_test_defaults_to_gemini(tmp_path, monkeypatch):
 
 def test_ad_detection_test_gemini_model_without_key(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
-    from podaddeduct import seed as seed_mod
+    from podaddeduct import secrets as sec_mod
     from podaddeduct.app import app
 
     with (
-        patch.object(seed_mod, "resolve_gemini_api_key", return_value=None),
-        patch.object(seed_mod, "_gemini_generate", side_effect=AssertionError("must not call Gemini")),
+        patch.object(sec_mod, "get_gemini_api_key", return_value=None),
+        patch("google.genai.Client", side_effect=AssertionError("must not call Gemini")),
         TestClient(app) as client,
     ):
-        r = client.post("/api/gemini-test", json={"model": "gemini-2.5-flash"})
+        r = client.post("/api/gemini-test", json={"model": "gemini-3.5-flash-lite"})
         assert r.status_code == 200
         body = r.json()
         assert body["ok"] is False

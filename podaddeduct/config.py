@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     public_base_url: str = ""
     process_recent: int = 2
     feed_item_limit: int = 300
-    min_ad_seconds: float = 15.0
+    min_ad_seconds: float = 10.0
     data_dir: Path = Path("./data")
     host: str = "0.0.0.0"
     port: int = 8080
@@ -49,7 +49,7 @@ class Settings(BaseSettings):
     # Optional shared password when exposed via tunnel (empty = no login locally).
     app_password: str = ""
 
-    # Transcription: Mac Parakeet by default; Docker compose sets Groq.
+    # Transcription: Apple Silicon GPU parakeet-mlx by default.
     stt_python: str = "./.venv-stt/bin/python"
     stt_sidecar: str = "./scripts/stt_sidecar.py"
     stt_model: str = "mlx-community/parakeet-tdt-0.6b-v3"
@@ -57,8 +57,14 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("GEMINI_API_KEY", "GOOGLE_API_KEY", "gemini_api_key"),
     )
-    gemini_model: str = "gemini-3.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
+    gemini_thinking_level: str = "MINIMAL"
+    gemini_service_tier: str = "flex"
     silence_snap_window: float = 2.0
+    crossfade_ms: float = 150.0
+    loudnorm_enabled: bool = True
+    loudnorm_mode: str = "single-pass"
+    target_lufs: float = -16.0
 
     @property
     def audio_dir(self) -> Path:

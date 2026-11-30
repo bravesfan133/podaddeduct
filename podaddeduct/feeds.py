@@ -43,9 +43,16 @@ def enclosure_version(ep: db.Episode, served: Path | None = None) -> int:
     return 0
 
 
-def enclosure_url_for(ep: db.Episode, public_base: str, served: Path | None = None) -> str:
+def enclosure_url_for(
+    ep: db.Episode,
+    public_base: str,
+    served: Path | None = None,
+    *,
+    feed_token: str | None = None,
+) -> str:
     v = enclosure_version(ep, served)
-    base = f"{public_base.rstrip('/')}/audio/{ep.id}"
+    prefix = f"/f/{feed_token}" if feed_token else ""
+    base = f"{public_base.rstrip('/')}{prefix}/audio/{ep.id}"
     return f"{base}?v={v}" if v else base
 
 
@@ -265,6 +272,8 @@ def generate_custom_feed_xml(
     feed: db.Feed,
     episodes: list[db.Episode],
     public_base: str,
+    *,
+    feed_token: str | None = None,
 ) -> str:
     """Build a lightweight RSS 2.0 feed from local episode rows.
 
@@ -286,7 +295,7 @@ def generate_custom_feed_xml(
         desc = _xml_text(ep.description or "")
         pub_out = _pubdate_out(ep.pub_date or "")
 
-        enc_url = enclosure_url_for(ep, public_base)
+        enc_url = enclosure_url_for(ep, public_base, feed_token=feed_token)
         length = str(ep.size_bytes or 0)
         served = db.served_audio_path(ep)
         if served:
@@ -294,7 +303,7 @@ def generate_custom_feed_xml(
                 length = str(served.stat().st_size)
             except OSError:
                 pass
-            enc_url = enclosure_url_for(ep, public_base, served)
+            enc_url = enclosure_url_for(ep, public_base, served, feed_token=feed_token)
 
         duration_tag = ""
         if ep.duration_seconds:
@@ -314,6 +323,41 @@ def generate_custom_feed_xml(
       <link>{escape(enc_url)}</link>
       <pubDate>{escape(pub_out)}</pubDate>
       <enclosure url="{escape(enc_url)}" length="{escape(length)}" type="audio/mpeg" />
+    </item>"""
+        )
+
+    if not items:
+        placeholder_path = Path(__file__).parent / "static" / "placeholder.mp3"
+        try:
+            ph_size = str(placeholder_path.stat().st_size)
+        except OSError:
+            ph_size = "4406"
+        base = public_base.rstrip("/")
+        ph_url = f"{base}/f/{feed_token}/placeholder.mp3" if feed_token else f"{base}/placeholder.mp3"
+        try:
+            from datetime import datetime, timezone
+            from email.utils import format_datetime
+
+            dt = datetime.fromisoformat(feed.created_at) if feed.created_at else datetime.now(timezone.utc)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ph_pub = format_datetime(dt)
+        except Exception:
+            ph_pub = "Thu, 01 Jan 2026 00:00:00 +0000"
+        items.append(
+            f"""
+    <item>
+      <title>Subscribed — waiting for next new episode</title>
+      <description>PodAdDeduct is monitoring this show. New episodes will appear here automatically once ads are removed.</description>
+      <itunes:title>Subscribed — waiting for next new episode</itunes:title>
+      <itunes:summary>PodAdDeduct is monitoring this show. New episodes will appear here automatically once ads are removed.</itunes:summary>
+      <itunes:author>{author}</itunes:author>
+      <itunes:explicit>false</itunes:explicit>
+      <itunes:duration>1</itunes:duration>
+      <guid isPermaLink="false">podaddeduct-placeholder:{feed.id}</guid>
+      <link>{escape(ph_url)}</link>
+      <pubDate>{escape(ph_pub)}</pubDate>
+      <enclosure url="{escape(ph_url)}" length="{escape(ph_size)}" type="audio/mpeg" />
     </item>"""
         )
 

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Statistics — podaddeduct</title>
+  {% include "_theme_head.html" %}
+  <style>
+    main { max-width:860px; margin:0 auto; padding:2rem 1.25rem 4rem; }
+    h1 { font-size:1.7rem; margin:0 0 0.25rem; }
+    h2 { font-size:1.1rem; margin:0 0 0.75rem; }
+    p.sub { color:var(--muted); margin-top:0; line-height:1.5; }
+    .kpis { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:0.85rem; margin:1.25rem 0; }
+    .kpi { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:1rem 1.1rem; }
+    .kpi .label { font-size:0.82rem; color:var(--muted); }
+    .kpi .val { font-size:1.5rem; font-weight:700; margin:0.25rem 0 0.15rem; font-variant-numeric:tabular-nums; }
+    .kpi .hint { font-size:0.8rem; color:var(--muted); line-height:1.35; }
+    .table-wrap { width:100%; overflow-x:auto; -webkit-overflow-scrolling:touch; }
+    table { width:100%; border-collapse:collapse; }
+    th, td { text-align:left; padding:0.6rem 0.45rem; border-bottom:1px solid var(--line); font-size:0.92rem; vertical-align:middle; }
+    th.num, td.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+    .showcell { display:flex; align-items:center; gap:0.6rem; min-width:0; }
+    .showcell img { width:36px; height:36px; border-radius:8px; object-fit:cover; background:var(--ghost-bg); flex-shrink:0; }
+    .showcell .titlewrap { min-width:0; }
+    .showcell .mob-sub { display:none; font-size:0.78rem; color:var(--muted); margin-top:0.15rem; }
+    .adbar { width:56px; height:7px; background:var(--inset); border-radius:99px; overflow:hidden; display:inline-block; vertical-align:middle; margin-right:0.4rem; }
+    .adbar > div { height:100%; background:var(--accent); }
+    .navlinks { display:flex; gap:1rem; align-items:center; font-size:0.9rem; }
+    @media (max-width: 640px) {
+      main { padding:1.25rem 0.9rem 3rem; }
+      h1 { font-size:1.45rem; }
+      .kpis { grid-template-columns:repeat(2, minmax(0, 1fr)); gap:0.65rem; }
+      .kpi { padding:0.8rem 0.85rem; }
+      .kpi .val { font-size:1.22rem; }
+      th, td { padding:0.55rem 0.3rem; font-size:0.86rem; }
+      .hide-sm { display:none; }
+      .showcell img { width:32px; height:32px; }
+      .showcell .mob-sub { display:block; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <div class="toprow">
+    <div class="navlinks">
+      <a href="/">← Shows</a>
+      <a href="/settings">Settings</a>
+    </div>
+    {% include "_theme_toggle.html" %}
+  </div>
+
+  <h1>Statistics</h1>
+  <p class="sub">Time saved from skipped ads and AI/processing costs across all podcasts.</p>
+
+  <div class="kpis">
+    <div class="kpi">
+      <div class="label">Total time saved</div>
+      <div class="val">{{ fmt_dur(totals.saved_seconds) }}</div>
+      <div class="hint">{{ totals.ad_pct }}% of {{ fmt_dur(totals.original_seconds) }}</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Total AI cost</div>
+      <div class="val">${{ '%.4f'|format(totals.cost_usd) }}</div>
+      <div class="hint">${{ '%.4f'|format(totals.avg_cost_usd) }} avg / ep</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Episodes cleaned</div>
+      <div class="val">{{ totals.episodes_processed }}</div>
+      <div class="hint">{{ totals.ads_removed }} ads · {{ fmt_dur(totals.avg_saved_seconds) }} avg</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Processing time</div>
+      <div class="val">{{ fmt_dur(totals.total_processing_seconds) }}</div>
+      <div class="hint">STT {{ fmt_dur(totals.stt_seconds) }} · AI {{ fmt_dur(totals.llm_seconds) }} · Cut {{ fmt_dur(totals.cut_seconds) }}</div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Per podcast</h2>
+    {% if shows %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Podcast</th>
+            <th class="num">Eps</th>
+            <th class="num hide-sm">Ads</th>
+            <th class="num">Saved</th>
+            <th class="num hide-sm">% Ads</th>
+            <th class="num">Cost</th>
+            <th class="num hide-sm">Avg / ep</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for s in shows %}
+          <tr>
+            <td>
+              <div class="showcell">
+                {% if s.artwork_url %}<img src="{{ s.artwork_url }}" alt="" />{% endif %}
+                <div class="titlewrap">
+                  <a href="/shows/{{ s.slug }}"><b>{{ s.title }}</b></a>
+                  {% if s.episodes_processed %}
+                  <div class="mob-sub">{{ s.ads_removed }} ads · {{ s.ad_pct }}% · ${{ '%.4f'|format(s.avg_cost_usd) }}/ep</div>
+                  {% endif %}
+                </div>
+              </div>
+            </td>
+            <td class="num">{{ s.episodes_processed }}</td>
+            <td class="num hide-sm">{{ s.ads_removed }}</td>
+            <td class="num">{% if s.episodes_processed %}{{ fmt_dur(s.saved_seconds) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+            <td class="num hide-sm">
+              {% if s.episodes_processed %}
+                <span class="adbar"><div style="width:{{ [s.ad_pct * 3, 100]|min }}%"></div></span>{{ s.ad_pct }}%
+              {% else %}<span class="muted">—</span>{% endif %}
+            </td>
+            <td class="num">{% if s.episodes_processed %}${{ '%.4f'|format(s.cost_usd) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+            <td class="num hide-sm">{% if s.episodes_processed %}${{ '%.4f'|format(s.avg_cost_usd) }}{% else %}<span class="muted">—</span>{% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="sub" style="margin:0">No shows added yet.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h2>Recent processed episodes</h2>
+    {% if recent %}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Episode</th>
+            <th class="num hide-sm">Ads</th>
+            <th class="num">Saved</th>
+            <th class="num hide-sm">% Ads</th>
+            <th class="num">Cost</th>
+            <th class="hide-sm">Model</th>
+          </tr>
+        </thead>
+        <tbody>
+        {% for ep in recent %}
+          <tr>
+            <td>
+              <a href="/episodes/{{ ep.id }}">{{ ep.title }}</a><br />
+              <span class="muted" style="font-size:0.8rem">{{ ep.feed_title }}</span>
+            </td>
+            <td class="num hide-sm">{{ ep.ads_count }}</td>
+            <td class="num">{{ fmt_dur(ep.saved_seconds) }}</td>
+            <td class="num hide-sm">{{ ep.ad_pct }}%</td>
+            <td class="num">${{ '%.4f'|format(ep.cost_usd) }}</td>
+            <td class="muted hide-sm" style="font-size:0.8rem">{{ ep.model or '—' }}{% if ep.service_tier %} ({{ ep.service_tier }}){% endif %}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="sub" style="margin:0">No episodes processed yet — click Prepare on any episode to see stats here.</p>
+    {% endif %}
+  </div>
+</main>
+</body>
+</html>

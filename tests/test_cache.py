@@ -87,8 +87,9 @@ def test_audio_head_queues_nothing(tmp_path, monkeypatch):
                            enclosure_url="https://example.com/ep.mp3", pub_date=None)
     client = TestClient(app, raise_server_exceptions=False)
     resp = client.head(f"/audio/{ep.id}")
-    assert resp.status_code == 200
-    # HEAD must not start work
+    # Strict no-fallback: uncleaned episodes return 503 Retry-After: 45 on HEAD and queue nothing.
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "45"
     assert db.get_episode(ep.id).status == "pending"
 
 
@@ -102,16 +103,15 @@ def test_audio_redirects_while_working(tmp_path, monkeypatch):
                            enclosure_url="https://example.com/ep.mp3", pub_date=None)
     client = TestClient(app, raise_server_exceptions=False)
     resp = client.get(f"/audio/{ep.id}", follow_redirects=False)
-    # Overcast treats 503 as "DELETED BY PUBLISHER"; 302 to the publisher
-    # enclosure plays immediately while cleaning runs in the background.
-    assert resp.status_code == 302
-    assert resp.headers["location"] == "https://example.com/ep.mp3"
+    # Strict no-fallback: never serve raw ad-filled publisher audio; queue + 503 Retry-After: 45.
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "45"
     assert ep.id in _queued or db.get_episode(ep.id).status in ("pending", "working")
     _queued.discard(ep.id)
 
 
 def test_audio_redirects_after_janitor_eviction(tmp_path, monkeypatch):
-    """Evicted episodes must stay playable via publisher fallback."""
+    """Evicted episodes re-queue with 503 Retry-After: 45 instead of falling back to raw ads."""
     from podaddeduct.app import app
     from podaddeduct.process import _queued
     from podaddeduct.retain import run_janitor
@@ -143,13 +143,40 @@ def test_audio_redirects_after_janitor_eviction(tmp_path, monkeypatch):
 
     client = TestClient(app, raise_server_exceptions=False)
     resp = client.get(f"/audio/{older.id}", follow_redirects=False)
-    assert resp.status_code == 302
-    assert resp.headers["location"] == "https://example.com/old.mp3"
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "45"
     _queued.discard(older.id)
 
     # Newer kept file still serves locally.
     resp2 = client.get(f"/audio/{newer.id}", follow_redirects=False)
     assert resp2.status_code == 200
+
+
+def test_secret_token_feed_and_audio_routes(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    from podaddeduct.app import app
+    from podaddeduct.secrets import get_feed_token
+
+    feed = db.create_feed(slug="tokshow", upstream_url="https://example.com/tok.rss", title="Tok Show")
+    ep = db.upsert_episode(feed.id, guid="t1", title="Ep 1",
+                           enclosure_url="https://example.com/t1.mp3", pub_date=None)
+    clean = tmp_path / "audio" / f"{ep.id}.clean.mp3"
+    clean.write_bytes(b"ID3" + b"y" * 200)
+    db.update_episode(ep.id, clean_audio_path=str(clean), size_bytes=203, status="ready")
+
+    tok = get_feed_token()
+    client = TestClient(app, raise_server_exceptions=False)
+    # Invalid token -> 404
+    assert client.get(f"/f/wrong-token/feeds/{feed.slug}.xml").status_code == 404
+    assert client.get(f"/f/wrong-token/audio/{ep.id}").status_code == 404
+
+    # Valid token -> 200 RSS XML containing tokenized enclosure URL + 200 clean MP3
+    r_xml = client.get(f"/f/{tok}/feeds/{feed.slug}.xml")
+    assert r_xml.status_code == 200
+    assert f"/f/{tok}/audio/{ep.id}" in r_xml.text
+    r_mp3 = client.get(f"/f/{tok}/audio/{ep.id}")
+    assert r_mp3.status_code == 200
+    assert len(r_mp3.content) == 203
 
 
 

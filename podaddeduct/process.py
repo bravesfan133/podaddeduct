@@ -10,8 +10,9 @@ from pathlib import Path
 
 from . import db
 from .config import settings
-from .cut import clean_path_for, cut_ads
+from .cut import clean_path_for, cut_and_normalize
 from .decode import load_mono_pcm, probe_duration
+from .detectors import DetectionContext, GeminiHydrogenDetector
 from .download import complete_marker_for, download_file
 from .intervals import Interval
 from .seed import (
@@ -19,10 +20,10 @@ from .seed import (
     evaluate_cut_guards,
     filter_max_duration,
     filter_min_duration,
-    find_ads_with_zen,
-    snap_edges_windowed,
 )
-from .stt import transcribe_audio, transcript_path_for
+from .stt import transcript_path_for
+from .transcribe import load_or_build_annotated_transcript
+from .webhook import notify_episode_error, notify_episode_ready
 
 logger = logging.getLogger("podaddeduct.process")
 
@@ -38,11 +39,11 @@ _recent_completed: deque[dict] = deque(maxlen=5)
 _STAGE_LABELS = {
     "queued": "Waiting",
     "downloading": "Downloading",
-    "encoding": "Compressing for Groq",
+    "encoding": "Preparing audio",
     "waiting_groq": "Waiting on Groq",
-    "transcribing": "Waiting on Groq",
-    "detecting": "Waiting on Gemini",
-    "cutting": "Cutting",
+    "transcribing": "Transcribing (Parakeet)",
+    "detecting": "Detecting ads (Gemini)",
+    "cutting": "Cutting & normalizing",
     "finishing": "Finishing",
 }
 
@@ -117,13 +118,15 @@ def describe_job(job: dict | None = None) -> str:
     if stage == "downloading":
         return f"Downloading… {detail}" if detail else "Downloading…"
     if stage == "encoding":
-        return f"Compressing audio for Groq… {detail}".rstrip() if detail else "Compressing audio for Groq…"
-    if stage in ("waiting_groq", "transcribing"):
+        return f"Preparing audio… {detail}".rstrip() if detail else "Preparing audio…"
+    if stage == "waiting_groq":
         return f"Waiting on Groq… {detail}".rstrip() if detail else "Waiting on Groq…"
+    if stage == "transcribing":
+        return f"Transcribing with Parakeet… {detail}".rstrip() if detail else "Transcribing with Parakeet…"
     if stage == "detecting":
-        return "Waiting on Gemini…"
+        return "Detecting ads with Gemini…"
     if stage == "cutting":
-        return "Cutting clean file…"
+        return "Cutting & normalizing MP3…"
     if stage == "finishing":
         return "Almost done…"
     return "Working…"
@@ -333,7 +336,12 @@ async def _worker_loop() -> None:
             await process_episode(episode_id)
         except Exception:
             logger.exception("Failed processing episode %s", episode_id)
-            db.update_episode(episode_id, status="error", error=traceback.format_exc()[-2000:])
+            err_tb = traceback.format_exc()[-2000:]
+            db.update_episode(episode_id, status="error", error=err_tb)
+            try:
+                await asyncio.to_thread(notify_episode_error, episode_id, friendly_error(err_tb))
+            except Exception:
+                logger.exception("episode %s error webhook failed", episode_id)
         finally:
             _job_done(episode_id)
             _queued.discard(episode_id)
@@ -373,6 +381,7 @@ async def process_episode(episode_id: int) -> None:
     # Manual marks with evicted files: fall through to re-cut from saved
     # marks below instead of returning early (would redirect forever).
 
+    t_ep = time.monotonic()
     db.update_episode(episode_id, status="working", error=None)
     audio_path = Path(ep.audio_path) if ep.audio_path else audio_path_for(episode_id)
     if audio_path.exists() and not complete_marker_for(audio_path).exists():
@@ -410,7 +419,7 @@ async def process_episode(episode_id: int) -> None:
         await asyncio.to_thread(_recut_saved, episode_id, audio_path, saved)
         logger.info("episode %s re-cut done in %.0fs", episode_id, time.monotonic() - t0)
     else:
-        await asyncio.to_thread(_detect_and_cut, episode_id, audio_path)
+        await asyncio.to_thread(_detect_and_cut, episode_id, audio_path, started_at=t_ep)
 
 
 def _queued_reseed(episode_id: int) -> bool:
@@ -449,11 +458,37 @@ def _stt_stage_cb(episode_id: int, stage: str, detail: str = "") -> None:
         return
 
 
-def _detect_and_cut(episode_id: int, audio_path: Path) -> None:
-    from .chapters import try_publisher_chapters
+def _episode_audio_cut_options(episode_id: int) -> dict:
+    """Resolve crossfade and loudnorm settings (per-show override > global)."""
+    loudnorm_on = db.runtime_bool("loudnorm_enabled")
+    ep = db.get_episode(episode_id)
+    if ep is not None:
+        feed = db.get_feed(ep.feed_id)
+        if feed is not None:
+            fs = db.get_feed_settings(feed)
+            if "loudnorm" in fs and fs["loudnorm"] is not None:
+                loudnorm_on = bool(fs["loudnorm"])
+    crossfade_ms = db.runtime_float("crossfade_ms", minimum=0.0, maximum=1000.0)
+    if crossfade_ms == 0.0 and not db.runtime_str("crossfade_ms"):
+        crossfade_ms = settings.crossfade_ms
+    loudnorm_mode = (db.runtime_str("loudnorm_mode") or settings.loudnorm_mode).strip().lower()
+    if loudnorm_mode not in {"single-pass", "two-pass"}:
+        loudnorm_mode = "single-pass"
+    target_lufs = db.runtime_float("target_lufs", minimum=-30.0, maximum=-5.0)
+    if target_lufs == 0.0:
+        target_lufs = settings.target_lufs
+    return {
+        "crossfade_ms": crossfade_ms,
+        "loudnorm": loudnorm_on,
+        "loudnorm_mode": loudnorm_mode,
+        "target_i": target_lufs,
+    }
 
-    t_all = time.monotonic()
-    logger.info("episode %s detecting ads", episode_id)
+
+def _detect_and_cut(episode_id: int, audio_path: Path, *, started_at: float | None = None) -> None:
+    """Primary pipeline: local Parakeet STT + silence gaps -> Gemini Flash-Lite (Flex) -> FFmpeg crossfade & loudnorm."""
+    t_all = started_at if started_at is not None else time.monotonic()
+    logger.info("episode %s starting detection pipeline", episode_id)
     db.update_episode(episode_id, status="working", error="Probing audio…")
 
     duration = probe_duration(audio_path)
@@ -461,81 +496,101 @@ def _detect_and_cut(episode_id: int, audio_path: Path) -> None:
         pcm, sr = load_mono_pcm(audio_path)
         duration = len(pcm) / float(sr)
 
-    ep = db.get_episode(episode_id)
+    stt_model = db.runtime_str("stt_model") or settings.stt_model
+    gemini_model = db.runtime_str("gemini_model") or settings.gemini_model
+    thinking_level = (db.runtime_str("gemini_thinking_level") or settings.gemini_thinking_level).upper()
+    service_tier = (db.runtime_str("gemini_service_tier") or settings.gemini_service_tier).lower()
     snap_win = db.runtime_float("silence_snap_window", minimum=0.0)
-    sources: list[str] = []
+    min_ad_s = effective_min_ad_seconds()
 
-    # 1) Publisher chapters with Ad/Sponsor titles — cut, no AI.
-    pub_ads = try_publisher_chapters(ep, duration) if ep is not None else None
-    if pub_ads:
-        ads = snap_edges_windowed(pub_ads, audio_path, duration, window=snap_win)
-        ads = filter_min_duration(ads, min_seconds=effective_min_ad_seconds())
-        ads = filter_max_duration(ads, duration=duration)
-        _finalize(episode_id, audio_path, duration, ads, sources=["chapters"])
-        logger.info(
-            "episode %s done via publisher chapters (%d ads, total %.0fs)",
-            episode_id,
-            len(ads),
-            time.monotonic() - t_all,
-        )
-        return
-
-    # 2) Transcript → one Gemini pass on the full transcript.
-    db.update_episode(episode_id, status="working", error="Waiting on Groq…")
-    _job_stage("waiting_groq")
-    t0 = time.monotonic()
-    transcript = None
-    if ep is not None:
-        from .ptranscript import try_publisher_transcript
-
-        transcript = try_publisher_transcript(ep, duration)
-        if transcript is not None:
-            try:
-                dest = transcript_path_for(episode_id)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_text(json.dumps(transcript, ensure_ascii=False), encoding="utf-8")
-            except OSError:
-                logger.warning("episode %s could not cache publisher transcript", episode_id)
-    if transcript is None:
-        transcript = transcribe_audio(
-            audio_path,
-            transcript_path_for(episode_id),
-            force=False,
-            progress_cb=lambda stage, detail="": _stt_stage_cb(episode_id, stage, detail),
-        )
-        transcript.setdefault("source", "local")
-    n_sent = len((transcript.get("sentences") or []))
-    logger.info("episode %s transcribed %d sentences in %.0fs", episode_id, n_sent, time.monotonic() - t0)
-
-    db.update_episode(episode_id, status="working", error="Waiting on Gemini…")
-    _job_stage("detecting")
-    t0 = time.monotonic()
-    detection = find_ads_with_zen(transcript, progress_cb=_job_progress)
-    detected = detection.ranges
-    if detection.sources:
-        sources.extend(detection.sources)
+    # 1) Local Apple Silicon transcription + fast silence detection (cached on disk).
+    db.update_episode(episode_id, status="working", error="Transcribing with Parakeet…")
+    _job_stage("transcribing")
+    transcript = load_or_build_annotated_transcript(
+        audio_path,
+        engine="parakeet",
+        model=stt_model,
+        cache_dir=settings.transcripts_dir,
+        use_cache=True,
+        lightweight_cues=True,
+    )
     logger.info(
-        "episode %s ad detection found %d ranges in %.0fs (gemini_ok=%s)",
+        "episode %s transcript ready (%d segments, stt=%.1fs, silences=%.1fs)",
         episode_id,
-        len(detected),
-        time.monotonic() - t0,
-        detection.gemini_ok,
+        len(transcript.segments),
+        transcript.transcribe_seconds,
+        transcript.cues_seconds,
     )
 
-    ads = snap_edges_windowed(detected, audio_path, duration, window=snap_win)
-    ads = filter_min_duration(ads, min_seconds=effective_min_ad_seconds())
+    # 2) Gemini LLM ad-boundary detection (bare compact prompt, Flex tier, no silent fallbacks).
+    db.update_episode(episode_id, status="working", error=f"Detecting ads ({gemini_model})…")
+    _job_stage("detecting")
+    detector = GeminiHydrogenDetector(
+        model=gemini_model,
+        thinking_level=thinking_level,
+        service_tier=service_tier,
+        prompt_format="bare",
+        lightweight_cues=True,
+        min_span_seconds=min_ad_s,
+        silence_snap_window=snap_win,
+    )
+    report = detector.detect_with_report(audio_path, context=DetectionContext(transcript=transcript))
+
+    ads = [sp.to_interval() for sp in report.spans]
+    ads = filter_min_duration(ads, min_seconds=min_ad_s)
     ads = filter_max_duration(ads, duration=duration)
 
-    warn = None
-    if detection.gemini_error and not detection.gemini_ok:
-        warn = (
-            "AI ad detection failed — only tight sponsor phrases (if any) were used. "
-            "Check Settings → Ad detection (Gemini key), then Re-check. "
-            f"({detection.gemini_error[:180]})"
+    # Preserve rich span metadata + cut transcript snippet for UI QA inspector.
+    span_by_bounds = {(round(sp.start, 2), round(sp.end, 2)): sp for sp in report.spans}
+    ad_dicts: list[dict] = []
+    for iv in ads:
+        sp = span_by_bounds.get((round(iv.start, 2), round(iv.end, 2)))
+        snippet = transcript.text_for_span(iv.start, iv.end, context_segments=0)
+        ad_dicts.append(
+            {
+                "start": round(iv.start, 3),
+                "end": round(iv.end, 3),
+                "sponsor": sp.sponsor if sp else "",
+                "ad_type": sp.ad_type if sp else "ad",
+                "confidence": round(sp.confidence, 3) if sp else 1.0,
+                "reason": sp.reason if sp else "",
+                "snippet": snippet[:5000],
+            }
         )
 
-    _finalize(episode_id, audio_path, duration, ads, warning=warn, sources=sources or None)
-    logger.info("episode %s done with %d ad ranges (total %.0fs)", episode_id, len(ads), time.monotonic() - t_all)
+    note = (
+        f"Detected via: parakeet-mlx + {gemini_model} ({service_tier}/{thinking_level.lower()}) · "
+        f"{report.inference_seconds:.1f}s · ${report.estimated_cost_usd:.4f}"
+    )
+    metrics = {
+        "model": gemini_model,
+        "service_tier": service_tier,
+        "thinking_level": thinking_level,
+        "cost_usd": round(float(report.estimated_cost_usd or 0.0), 6),
+        "input_tokens": int(report.input_tokens or 0),
+        "output_tokens": int(report.output_tokens or 0),
+        "stt_seconds": round(float(transcript.transcribe_seconds or 0.0), 2),
+        "cues_seconds": round(float(transcript.cues_seconds or 0.0), 2),
+        "llm_seconds": round(float(report.inference_seconds or 0.0), 2),
+        "original_duration_seconds": round(float(duration), 2),
+    }
+    _finalize(
+        episode_id,
+        audio_path,
+        duration,
+        ads,
+        ad_dicts=ad_dicts,
+        note=note,
+        metrics=metrics,
+        notify=True,
+        started_at=t_all,
+    )
+    logger.info(
+        "episode %s done with %d ad ranges (total %.0fs)",
+        episode_id,
+        len(ads),
+        time.monotonic() - t_all,
+    )
 
 
 def _finalize(
@@ -544,8 +599,13 @@ def _finalize(
     duration: float,
     ads: list[Interval],
     *,
+    ad_dicts: list[dict] | None = None,
     warning: str | None = None,
     sources: list[str] | None = None,
+    note: str | None = None,
+    metrics: dict | None = None,
+    notify: bool = False,
+    started_at: float | None = None,
 ) -> None:
     from .chapters import intervals_to_dicts
 
@@ -553,48 +613,66 @@ def _finalize(
     guard = evaluate_cut_guards(ads, duration)
     if not guard.ok:
         logger.warning("episode %s cut refused: %s", episode_id, guard.reason)
+        err_msg = (guard.reason or "Ad marks unsafe — refusing to cut.")[:1500]
         db.update_episode(
             episode_id,
             audio_path=str(audio_path),
             duration_seconds=duration,
-            ad_ranges_json=json.dumps(intervals_to_dicts(guard.ranges)),
+            ad_ranges_json=json.dumps(ad_dicts if ad_dicts is not None else intervals_to_dicts(guard.ranges)),
             status="error",
-            error=(guard.reason or "Ad marks unsafe — original kept.")[:1500],
+            error=err_msg,
             clean_audio_path=None,
             size_bytes=_file_size(audio_path),
         )
+        if notify:
+            try:
+                notify_episode_error(episode_id, friendly_error(err_msg))
+            except Exception:
+                logger.exception("episode %s guard-refusal webhook failed", episode_id)
         return
 
     ads = guard.ranges
-    ad_dicts = intervals_to_dicts(ads)
+    final_dicts = ad_dicts if (ad_dicts is not None and len(ad_dicts) == len(ads)) else intervals_to_dicts(ads)
+    cut_opts = _episode_audio_cut_options(episode_id)
+    clean_path = clean_path_for(episode_id)
+
     fields: dict = {
         "audio_path": str(audio_path),
         "duration_seconds": duration,
-        "ad_ranges_json": json.dumps(ad_dicts),
+        "ad_ranges_json": json.dumps(final_dicts),
         "status": "ready",
         "error": None,
     }
     if warning:
         fields["error"] = warning[:1500]
+    elif note:
+        fields["error"] = note[:1500]
     elif sources:
         fields["error"] = ("Detected via: " + ", ".join(sources))[:1500]
-    if sources:
-        logger.info("episode %s ad sources: %s", episode_id, ",".join(sources))
 
-    clean_path = clean_path_for(episode_id)
-    if ads:
-        try:
-            _job_stage("cutting")
-            t0 = time.monotonic()
-            cut_ads(audio_path, ads, clean_path, duration=duration)
-            logger.info("episode %s ffmpeg cut done in %.0fs", episode_id, time.monotonic() - t0)
-            fields["clean_audio_path"] = str(clean_path)
-            fields["size_bytes"] = _file_size(clean_path)
-        except Exception as exc:
-            logger.exception("ffmpeg cut failed for episode %s", episode_id)
-            fields["error"] = f"Ads found but the clean file failed: {exc}"[:1500]
-            fields["clean_audio_path"] = None
-            fields["size_bytes"] = _file_size(audio_path)
+    # Cut ads and/or apply loudness normalization. Never silently fall back to raw audio on failure.
+    if ads or cut_opts["loudnorm"]:
+        _job_stage("cutting")
+        t0 = time.monotonic()
+        cut_and_normalize(
+            audio_path,
+            ads,
+            clean_path,
+            duration=duration,
+            crossfade_ms=cut_opts["crossfade_ms"],
+            loudnorm=cut_opts["loudnorm"],
+            loudnorm_mode=cut_opts["loudnorm_mode"],
+            target_i=cut_opts["target_i"],
+        )
+        cut_elapsed = time.monotonic() - t0
+        logger.info("episode %s ffmpeg cut_and_normalize done in %.0fs", episode_id, cut_elapsed)
+        if metrics is not None:
+            metrics["cut_seconds"] = round(cut_elapsed, 2)
+        fields["clean_audio_path"] = str(clean_path)
+        fields["size_bytes"] = _file_size(clean_path)
+        out_dur = probe_duration(clean_path)
+        if out_dur > 0:
+            fields["duration_seconds"] = out_dur
     else:
         try:
             clean_path.unlink(missing_ok=True)
@@ -603,10 +681,14 @@ def _finalize(
         fields["clean_audio_path"] = None
         fields["size_bytes"] = _file_size(audio_path)
 
+    if metrics is not None:
+        fields["metrics_json"] = json.dumps(metrics)
+
     # Cache, not archive: drop the big original once the clean file exists.
     if fields.get("clean_audio_path") and db.runtime_bool("delete_original_after_cut"):
         try:
             Path(audio_path).unlink(missing_ok=True)
+            complete_marker_for(Path(audio_path)).unlink(missing_ok=True)
             fields["audio_path"] = None
         except OSError:
             pass
@@ -614,6 +696,13 @@ def _finalize(
     db.update_episode(episode_id, **fields)
     if fields.get("status") in {"ready", "manual"}:
         _record_completed(episode_id)
+        if notify:
+            try:
+                proc_s = (time.monotonic() - started_at) if started_at is not None else None
+                cost = float(metrics.get("cost_usd", 0.0)) if metrics is not None else None
+                notify_episode_ready(episode_id, processing_seconds=proc_s, cost_usd=cost)
+            except Exception:
+                logger.exception("episode %s ready webhook failed", episode_id)
 
     try:
         from .retain import run_janitor
@@ -649,13 +738,22 @@ async def apply_manual_ranges(episode_id: int, ad_dicts: list[dict[str, float]])
     clean_path = clean_path_for(episode_id)
     clean_audio_path: str | None = None
     cut_error: str | None = None
-    if ads:
-        try:
-            cut_ads(audio_path, ads, clean_path, duration=duration)
-            clean_audio_path = str(clean_path)
-        except Exception as exc:
-            logger.exception("ffmpeg cut failed for episode %s", episode_id)
-            cut_error = f"Marks saved but the clean file failed: {exc}"[:1500]
+    cut_opts = _episode_audio_cut_options(episode_id)
+    if ads or cut_opts["loudnorm"]:
+        cut_and_normalize(
+            audio_path,
+            ads,
+            clean_path,
+            duration=duration,
+            crossfade_ms=cut_opts["crossfade_ms"],
+            loudnorm=cut_opts["loudnorm"],
+            loudnorm_mode=cut_opts["loudnorm_mode"],
+            target_i=cut_opts["target_i"],
+        )
+        clean_audio_path = str(clean_path)
+        out_dur = probe_duration(clean_path)
+        if out_dur > 0:
+            duration = out_dur
     else:
         try:
             clean_path.unlink(missing_ok=True)

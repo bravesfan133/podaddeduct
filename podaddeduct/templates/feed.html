@@ -36,11 +36,19 @@
   </div>
 
   <div class="card">
-    <b>Paste this once in Apple Podcasts</b>
+    <b>Clean RSS URL for Overcast (secret-token protected)</b>
     <div class="linkbox"><code id="feedlink">{{ player_url }}</code></div>
+    {% if funnel and funnel.needs_approval_url %}
+    <p class="muted" style="margin:0.5rem 0">Tailscale Funnel needs a one-time approval on your account to switch this from local LAN to <code>{{ funnel.base_url }}</code> (only secret feed URLs are exposed; web UI stays local):
+      <a href="{{ funnel.needs_approval_url }}" target="_blank" rel="noopener">Approve in Tailscale</a> ·
+      <form method="post" action="/settings/funnel-connect" style="display:inline;margin:0"><button type="submit" class="ghost" style="padding:0.2rem 0.6rem;font-size:0.85rem;margin:0">Connect now</button></form>
+    </p>
+    {% elif funnel and funnel.active %}
+    <p class="muted" style="margin:0.45rem 0"><span class="pill ok">Tailscale Funnel active</span> · Only secret feed URLs are reachable externally; web UI stays local.</p>
+    {% endif %}
     <p style="margin:0.6rem 0">
-      <button type="button" id="copy">Copy link</button>
-      <span class="muted">Podcasts → Library → … → Follow a Show by URL → paste</span>
+      <button type="button" id="copy">Copy Clean RSS URL for Overcast</button>
+      <span class="muted">Overcast → + → Add URL → paste</span>
     </p>
     <form method="post" action="/shows/{{ feed.slug }}/refresh" style="display:inline">
       <button type="submit" class="ghost">Check for new episodes</button>
@@ -60,8 +68,10 @@
     <b>How this show behaves</b>
     <form method="post" action="/shows/{{ feed.slug }}/settings">
       <input type="hidden" name="settings_form" value="1" />
+      <input type="hidden" name="loudnorm_present" value="1" />
       <div class="row">
-        <div><label><input type="checkbox" name="auto_download" value="1" {% if feed_settings.auto_download %}checked{% endif %} /> Prepare new episodes automatically</label></div>
+        <div><label><input type="checkbox" name="auto_download" value="1" {% if feed_settings.auto_download %}checked{% endif %} /> Auto-process new episodes</label></div>
+        <div><label><input type="checkbox" name="loudnorm" value="1" {% if feed_settings.get('loudnorm', True) %}checked{% endif %} /> Loudness normalization (<code>loudnorm</code>)</label></div>
         <div><label>Keep latest <span class="muted">(empty = global: {{ keep_last_global }})</span></label><input type="number" name="keep_last" min="1" max="50" value="{{ keep_last_raw or '' }}" placeholder="{{ keep_last_global }}" /></div>
       </div>
       <p><button type="submit">Save</button></p>
@@ -92,7 +102,8 @@
           {% if r.ep.status == 'ready' or r.ep.status == 'manual' %}<span class="status-ready"><span class="pill ok">Ready</span><form method="post" action="/episodes/{{ r.ep.id }}/recheck" style="display:inline;margin:0"><button type="submit" class="ghost recheck-btn">Recheck</button></form></span>
           {% elif r.ep.status == 'working' %}<span class="pill warn">Cleaning…</span>
           {% elif r.ep.status == 'error' %}<span class="pill warn">Needs attention</span>
-          {% else %}<span class="pill">New</span>{% endif %}
+          {% elif r.is_new %}<span class="pill">New</span>
+          {% else %}<span class="pill muted">Unprocessed</span>{% endif %}
         </td>
         <td class="muted" data-saved-cell>{% if r.ads and r.ep.status in ('ready', 'manual') %}{{ r.ads }} ads · {{ '%d:%02d'|format(r.saved//60, r.saved%60) }}{% else %}—{% endif %}</td>
         <td data-action-cell>{% if r.ep.status in ('pending', 'error') %}<form method="post" action="/episodes/{{ r.ep.id }}/recheck" style="display:inline"><button type="submit" class="ghost" style="margin:0;padding:0.35rem 0.7rem;font-size:0.85rem">Prepare</button></form>{% endif %}</td>

@@ -32,11 +32,27 @@
 <body>
 <main>
   <div class="toprow">
-    <a class="navlink" href="/settings">⚙ Settings</a>
+    <div style="display:flex;gap:1rem;align-items:center">
+      <a class="navlink" href="/stats">Stats</a>
+      <a class="navlink" href="/settings">Settings</a>
+    </div>
     {% include "_theme_toggle.html" %}
   </div>
   <h1>Your podcasts, without the ads</h1>
-  <p class="sub">Add a show, copy its link into Apple Podcasts once, and new episodes show up cleaned. Old episodes are deleted automatically so your disk stays small.</p>
+  <p class="sub">Add a show, copy its clean RSS URL into Overcast once, and new episodes show up ad-free and loudness-normalized. Old episodes are pruned automatically so disk usage stays small.</p>
+
+  {% if funnel and funnel.needs_approval_url %}
+  <div class="card" style="border-color:var(--warn, #c90)">
+    <b>One-time Tailscale Funnel approval needed for Overcast</b>
+    <p class="sub" style="margin:0.35rem 0">Only your secret feed path (<code>/f/…</code>) is shared with Overcast — this web UI stays local-only with no password needed.</p>
+    <p style="margin:0.5rem 0 0">
+      <a href="{{ funnel.needs_approval_url }}" target="_blank" rel="noopener"><button type="button">1. Approve Funnel in Tailscale</button></a>
+      <form method="post" action="/settings/funnel-connect" style="display:inline;margin:0"><button type="submit" class="ghost">2. Connect</button></form>
+    </p>
+  </div>
+  {% elif funnel and funnel.active %}
+  <p class="sub" style="font-size:0.85rem"><span class="pill ok">Tailscale Funnel active</span> &nbsp;Overcast feeds served at <code>{{ funnel.base_url }}</code> (only secret feed URLs exposed; web UI stays local).</p>
+  {% endif %}
 
   <div class="card queue-card" id="queueCard" data-queue-root>
     <h2>Processing</h2>
@@ -68,10 +84,10 @@
   </div>
 
   <div class="card">
-    <h2>2 &nbsp;Listen in Apple Podcasts</h2>
+    <h2>2 &nbsp;Subscribe in Overcast</h2>
     <div class="steps">
-      <div><b>①</b> Copy a show link below → Podcasts → Library → <b>…</b> → <b>Follow a Show by URL</b> → paste.</div>
-      <div><b>②</b> Play. First clean of a new episode takes a few minutes (Groq transcript + one Gemini pass); afterwards it's instant.</div>
+      <div><b>①</b> Copy a show’s clean RSS URL below → Overcast → <b>+</b> → <b>Add URL</b> → paste.</div>
+      <div><b>②</b> Episodes transcribe locally on Apple Silicon (Parakeet) + strip ads via Gemini 3.5 Flash-Lite (Flex) + normalize loudness.</div>
     </div>
     {% if cards %}
     <ul id="showList">
@@ -83,11 +99,11 @@
           <div class="meta" data-show-meta>
             {% if c.working %}<span class="pill warn">Cleaning {{ c.working }}…</span>
             {% elif c.ready %}<span class="pill ok">{{ c.ready }} ready</span>
-            {% else %}<span class="pill">New — opens on first play</span>{% endif %}
+            {% else %}<span class="pill muted">Unprocessed</span>{% endif %}
+            &nbsp;·&nbsp;<span class="muted">Auto-process: {{ 'ON' if c.settings.auto_download else 'OFF' }}</span>
           </div>
-          <code class="url" id="u-{{ c.feed.slug }}">{{ public_base }}/feeds/{{ c.feed.slug }}.xml</code>
         </div>
-        <button type="button" data-copy="{{ public_base }}/feeds/{{ c.feed.slug }}.xml">Copy link</button>
+        <button type="button" data-copy="{{ c.overcast_url }}" style="margin-top:0;white-space:nowrap">Copy RSS</button>
       </li>
       {% endfor %}
     </ul>

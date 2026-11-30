@@ -1,3 +1,7 @@
 #!/bin/sh
-# Run podaddeduct with the project venv (system python has no deps).
-exec "$(dirname "$0")/.venv/bin/python" -m podaddeduct "$@"
+# Run PodAdDeduct natively on Apple Silicon (Metal/MLX GPU + Homebrew FFmpeg).
+set -e
+DIR="$(cd "$(dirname "$0")" && pwd)"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+cd "$DIR"
+exec "$DIR/.venv/bin/python" -m podaddeduct "$@"

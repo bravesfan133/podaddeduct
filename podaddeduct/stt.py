@@ -107,21 +107,25 @@ def _resolve_tool(ref: str) -> Path | None:
 
 def backend_status() -> dict:
     """Self-check for the transcription pipeline. Cheap: no model load."""
-    from . import db
+    import importlib.util
+    import sys
 
-    tool_ref = db.runtime_str("stt_python")
-    script = Path(db.runtime_str("stt_sidecar"))
-    tool = _resolve_tool(tool_ref)
-    import shutil
+    from . import cut, db
 
-    ffmpeg = shutil.which("ffmpeg")
-    ok = tool is not None and script.exists() and ffmpeg is not None
+    parakeet_installed = importlib.util.find_spec("parakeet_mlx") is not None
+    try:
+        ffmpeg = cut.find_ffmpeg()
+    except FileNotFoundError:
+        ffmpeg = None
+    ok = parakeet_installed and ffmpeg is not None
     return {
         "ok": ok,
-        "tool_ref": tool_ref,
-        "tool_resolved": str(tool) if tool else None,
-        "script": str(script),
-        "script_exists": script.exists(),
+        "engine": "parakeet-mlx",
+        "parakeet_installed": parakeet_installed,
+        "tool_ref": sys.executable,
+        "tool_resolved": sys.executable,
+        "script": "parakeet-mlx",
+        "script_exists": parakeet_installed,
         "ffmpeg": ffmpeg,
         "faster_whisper_installed": False,
         "model": db.runtime_str("stt_model"),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets as _secrets
 from pathlib import Path
 
 from .config import settings
@@ -83,7 +84,7 @@ def gemini_key_status() -> dict:
         "configured": bool(stored or env),
         "source": source,
         "hint": hint,
-        "model": _db.runtime_str("gemini_model") or "gemini-3.5-flash",
+        "model": _db.runtime_str("gemini_model") or "gemini-3.5-flash-lite",
     }
 
 
@@ -127,3 +128,66 @@ def password_source() -> str | None:
 
 def set_app_password(value: str) -> None:
     save_secrets({"app_password": value})
+
+
+def get_feed_token() -> str:
+    """Return unguessable secret path token for public Overcast RSS / audio URLs."""
+    env = (os.environ.get("FEED_TOKEN") or "").strip()
+    if env:
+        return env
+    stored = (load_secrets().get("feed_token") or "").strip()
+    if stored:
+        return stored
+    token = _secrets.token_urlsafe(24)
+    save_secrets({"feed_token": token})
+    return token
+
+
+def rotate_feed_token() -> str:
+    """Generate and persist a fresh secret feed token."""
+    token = _secrets.token_urlsafe(24)
+    save_secrets({"feed_token": token})
+    return token
+
+
+def get_webhook_url() -> str | None:
+    """UI-saved webhook URL first, then WEBHOOK_URL / DISCORD_WEBHOOK_URL env."""
+    stored = (load_secrets().get("webhook_url") or "").strip()
+    if stored:
+        return stored
+    for name in ("WEBHOOK_URL", "DISCORD_WEBHOOK_URL"):
+        val = (os.environ.get(name) or "").strip()
+        if val:
+            return val
+    return None
+
+
+def set_webhook_url(url: str | None) -> None:
+    url = (url or "").strip()
+    save_secrets({"webhook_url": url or None})
+
+
+def webhook_url_status() -> dict:
+    """Safe status for UI — never exposes the full webhook token."""
+    from urllib.parse import urlparse
+
+    stored = (load_secrets().get("webhook_url") or "").strip()
+    env = ""
+    if not stored:
+        for name in ("WEBHOOK_URL", "DISCORD_WEBHOOK_URL"):
+            env = (os.environ.get(name) or "").strip()
+            if env:
+                break
+    raw = stored or env
+    source = "ui" if stored else ("env" if env else None)
+    hint = ""
+    if raw:
+        parsed = urlparse(raw)
+        host = parsed.netloc or ""
+        tail = raw[-4:] if len(raw) > 8 else ""
+        hint = f"{parsed.scheme}://{host}/…{tail}" if host else "••••"
+    return {
+        "configured": bool(raw),
+        "source": source,
+        "hint": hint,
+    }

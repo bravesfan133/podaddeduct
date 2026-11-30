@@ -117,7 +117,7 @@ def test_gemini_model_default(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch)
     from podaddeduct import seed as seed_mod
 
-    assert seed_mod.gemini_model() == "gemini-3.5-flash"
+    assert seed_mod.gemini_model() == "gemini-3.5-flash-lite"
     db.set_global_settings({"gemini_model": "gemini-2.5-flash"})
     assert seed_mod.gemini_model() == "gemini-2.5-flash"
 

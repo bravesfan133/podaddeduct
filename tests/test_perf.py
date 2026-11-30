@@ -82,7 +82,8 @@ def test_feed_render_local_no_upstream(tmp_path, monkeypatch):
         r1 = client.get("/feeds/mini.xml")
         assert r1.status_code == 200
         assert r1.headers.get("cache-control", "").startswith("public")
-        assert "<item>" not in r1.text
+        assert r1.text.count("<item>") == 1
+        assert "placeholder.mp3" in r1.text
         assert "Local desc" in r1.text
         assert calls["n"] == 0
 
