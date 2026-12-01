@@ -703,6 +703,12 @@ def _finalize(
                 notify_episode_ready(episode_id, processing_seconds=proc_s, cost_usd=cost)
             except Exception:
                 logger.exception("episode %s ready webhook failed", episode_id)
+            try:
+                from .overcast_ping import ping_overcast_for_episode
+
+                ping_overcast_for_episode(episode_id)
+            except Exception:
+                logger.exception("episode %s overcast ping failed", episode_id)
 
     try:
         from .retain import run_janitor
