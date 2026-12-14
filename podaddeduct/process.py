@@ -10,9 +10,9 @@ from pathlib import Path
 
 from . import db
 from .config import settings
-from .cut import clean_path_for, cut_and_normalize
+from .cut import all_clean_paths_for, clean_path_for, cut_and_normalize
 from .decode import load_mono_pcm, probe_duration
-from .detectors import DetectionContext, GeminiHydrogenDetector
+from .detectors import DetectionContext, GeminiHydrogenDetector, escalate_suspicious_windows
 from .download import complete_marker_for, download_file
 from .intervals import Interval
 from .seed import (
@@ -256,6 +256,40 @@ _queued: set[int] = set()
 PRIO_TAPPED = 0
 PRIO_BACKGROUND = 1
 
+# Keep on-demand requested episodes safe from immediate keep-last janitor eviction.
+_ONDEMAND_GRACE_SECONDS = 6 * 3600.0
+_ondemand_until: dict[tuple[str, int], float] = {}
+
+
+def mark_ondemand(episode_id: int) -> None:
+    _ondemand_until[(str(settings.db_path), int(episode_id))] = time.monotonic() + _ONDEMAND_GRACE_SECONDS
+
+
+def clear_ondemand(episode_id: int | None = None) -> None:
+    if episode_id is None:
+        _ondemand_until.clear()
+    else:
+        _ondemand_until.pop((str(settings.db_path), int(episode_id)), None)
+
+
+def active_episode_ids() -> set[int]:
+    """Episode IDs currently executing or waiting in the worker queue."""
+    ids = set(_queued)
+    if _current and _current.get("episode_id") is not None:
+        ids.add(int(_current["episode_id"]))
+    return ids
+
+
+def protected_episode_ids() -> set[int]:
+    """Episode IDs the janitor must not evict (active + recent on-demand requests)."""
+    now = time.monotonic()
+    cur_db = str(settings.db_path)
+    expired = [k for k, until in _ondemand_until.items() if until <= now]
+    for k in expired:
+        _ondemand_until.pop(k, None)
+    ondemand = {eid for (db_key, eid) in _ondemand_until if db_key == cur_db}
+    return active_episode_ids() | ondemand
+
 
 def get_queue() -> asyncio.PriorityQueue[tuple[int, int, int]]:
     global _queue
@@ -283,6 +317,8 @@ async def enqueue_episode(episode_id: int, *, reseed: bool = False, priority: bo
     priority=True puts a player tap ahead of background jobs.
     """
     global _seq
+    if priority:
+        mark_ondemand(episode_id)
     if reseed:
         clear_for_redetect(episode_id, clear_transcript=False)
     else:
@@ -316,6 +352,8 @@ def friendly_error(err: str | None) -> str:
         return "Ad marks looked unsafe (would wipe most of the episode) — original kept. Fix by hand or Re-check."
     if "gemini" in text and ("key" in text or "401" in text or "403" in text or "auth" in text or "api key" in text):
         return "Ad detection needs a valid Gemini API key — check Settings → Ad detection."
+    if ("503" in text or "unavailable" in text or "high demand" in text) and ("gemini" in text or "genai" in text or "models" in text):
+        return "Gemini was temporarily overloaded (503) — hit Prepare to retry shortly."
     if "gemini" in text or "ad detection" in text:
         return "Ad detection failed — check Settings → Ad detection, then hit Prepare to retry."
     if "ffmpeg" in text:
@@ -411,8 +449,25 @@ async def process_episode(episode_id: int) -> None:
         logger.info("episode %s downloaded %d MB in %.0fs", episode_id, size_mb, time.monotonic() - t0)
         db.update_episode(episode_id, audio_path=str(audio_path))
 
-    saved = db.get_ad_ranges(db.get_episode(episode_id) or ep)
-    if saved and not _queued_reseed(episode_id):
+    fresh_ep = db.get_episode(episode_id) or ep
+    saved = db.get_ad_ranges(fresh_ep)
+    use_saved = bool(saved and not _queued_reseed(episode_id))
+    if use_saved:
+        dur = await asyncio.to_thread(probe_duration, audio_path)
+        orig_dur = float(db.get_episode_metrics(fresh_ep).get("original_duration_seconds") or 0.0)
+        max_ad_end = max((float(r.get("end") or 0.0) for r in saved), default=0.0)
+        if (dur > 0 and orig_dur > 0 and abs(dur - orig_dur) > 5.0) or (
+            dur > 0 and max_ad_end > dur + 2.0
+        ):
+            logger.warning(
+                "episode %s DAI duration drift (downloaded=%.1fs, original=%.1fs, max_ad_end=%.1fs); re-detecting ads",
+                episode_id,
+                dur,
+                orig_dur,
+                max_ad_end,
+            )
+            use_saved = False
+    if use_saved:
         # Re-cut from saved marks (janitor evicted the file earlier).
         _job_stage("cutting")
         t0 = time.monotonic()
@@ -477,11 +532,19 @@ def _episode_audio_cut_options(episode_id: int) -> dict:
     target_lufs = db.runtime_float("target_lufs", minimum=-30.0, maximum=-5.0)
     if target_lufs == 0.0:
         target_lufs = settings.target_lufs
+    audio_format = (db.runtime_str("audio_format") or settings.audio_format).strip().lower()
+    if audio_format not in {"m4a", "mp3"}:
+        audio_format = "m4a"
+    audio_bitrate = (db.runtime_str("audio_bitrate") or settings.audio_bitrate).strip().lower()
+    if audio_bitrate not in {"48k", "64k", "96k", "128k"}:
+        audio_bitrate = settings.audio_bitrate
     return {
         "crossfade_ms": crossfade_ms,
         "loudnorm": loudnorm_on,
         "loudnorm_mode": loudnorm_mode,
         "target_i": target_lufs,
+        "audio_format": audio_format,
+        "audio_bitrate": audio_bitrate,
     }
 
 
@@ -536,15 +599,38 @@ def _detect_and_cut(episode_id: int, audio_path: Path, *, started_at: float | No
     )
     report = detector.detect_with_report(audio_path, context=DetectionContext(transcript=transcript))
 
+    raw_esc = (db.runtime_str("gemini_escalation_model") or "").strip()
+    escalation_model = "" if raw_esc.lower() in {"off", "none", "disabled", "false", "0"} else raw_esc
+    if escalation_model and (escalation_model != gemini_model or thinking_level == "MINIMAL"):
+        report = escalate_suspicious_windows(
+            audio_path,
+            transcript,
+            report,
+            escalation_model=escalation_model,
+            service_tier=service_tier,
+            min_span_seconds=min_ad_s,
+            silence_snap_window=snap_win,
+            detector_factory=GeminiHydrogenDetector,
+        )
+
     ads = [sp.to_interval() for sp in report.spans]
     ads = filter_min_duration(ads, min_seconds=min_ad_s)
     ads = filter_max_duration(ads, duration=duration)
 
+    def _best_matching_span(iv: Interval):
+        best = None
+        best_ov = 0.0
+        for sp in report.spans:
+            ov = min(iv.end, sp.end) - max(iv.start, sp.start)
+            if ov > best_ov:
+                best_ov = ov
+                best = sp
+        return best
+
     # Preserve rich span metadata + cut transcript snippet for UI QA inspector.
-    span_by_bounds = {(round(sp.start, 2), round(sp.end, 2)): sp for sp in report.spans}
     ad_dicts: list[dict] = []
     for iv in ads:
-        sp = span_by_bounds.get((round(iv.start, 2), round(iv.end, 2)))
+        sp = _best_matching_span(iv)
         snippet = transcript.text_for_span(iv.start, iv.end, context_segments=0)
         ad_dicts.append(
             {
@@ -558,13 +644,17 @@ def _detect_and_cut(episode_id: int, audio_path: Path, *, started_at: float | No
             }
         )
 
+    rep_meta = report.metadata or {}
+    actual_tier = str(rep_meta.get("service_tier") or service_tier).lower()
+    esc_added = int(rep_meta.get("escalation_added") or 0)
+    esc_tag = f" + {rep_meta['escalation_model']}(+{esc_added})" if esc_added and rep_meta.get("escalation_model") else ""
     note = (
-        f"Detected via: parakeet-mlx + {gemini_model} ({service_tier}/{thinking_level.lower()}) · "
+        f"Detected via: parakeet-mlx + {gemini_model}{esc_tag} ({actual_tier}/{thinking_level.lower()}) · "
         f"{report.inference_seconds:.1f}s · ${report.estimated_cost_usd:.4f}"
     )
     metrics = {
         "model": gemini_model,
-        "service_tier": service_tier,
+        "service_tier": actual_tier,
         "thinking_level": thinking_level,
         "cost_usd": round(float(report.estimated_cost_usd or 0.0), 6),
         "input_tokens": int(report.input_tokens or 0),
@@ -574,6 +664,11 @@ def _detect_and_cut(episode_id: int, audio_path: Path, *, started_at: float | No
         "llm_seconds": round(float(report.inference_seconds or 0.0), 2),
         "original_duration_seconds": round(float(duration), 2),
     }
+    if rep_meta.get("escalation_model"):
+        metrics["escalation_model"] = str(rep_meta["escalation_model"])
+        metrics["escalation_windows"] = int(rep_meta.get("escalation_windows") or 0)
+        metrics["escalation_added"] = esc_added
+        metrics["escalation_cost_usd"] = float(rep_meta.get("escalation_cost_usd") or 0.0)
     _finalize(
         episode_id,
         audio_path,
@@ -634,7 +729,7 @@ def _finalize(
     ads = guard.ranges
     final_dicts = ad_dicts if (ad_dicts is not None and len(ad_dicts) == len(ads)) else intervals_to_dicts(ads)
     cut_opts = _episode_audio_cut_options(episode_id)
-    clean_path = clean_path_for(episode_id)
+    clean_path = clean_path_for(episode_id, cut_opts["audio_format"])
 
     fields: dict = {
         "audio_path": str(audio_path),
@@ -663,7 +758,14 @@ def _finalize(
             loudnorm=cut_opts["loudnorm"],
             loudnorm_mode=cut_opts["loudnorm_mode"],
             target_i=cut_opts["target_i"],
+            bitrate=cut_opts["audio_bitrate"],
         )
+        for p in all_clean_paths_for(episode_id):
+            if p != clean_path:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
         cut_elapsed = time.monotonic() - t0
         logger.info("episode %s ffmpeg cut_and_normalize done in %.0fs", episode_id, cut_elapsed)
         if metrics is not None:
@@ -674,10 +776,11 @@ def _finalize(
         if out_dur > 0:
             fields["duration_seconds"] = out_dur
     else:
-        try:
-            clean_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for p in all_clean_paths_for(episode_id):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
         fields["clean_audio_path"] = None
         fields["size_bytes"] = _file_size(audio_path)
 
@@ -711,9 +814,13 @@ def _finalize(
                 logger.exception("episode %s overcast ping failed", episode_id)
 
     try:
+        import inspect
         from .retain import run_janitor
 
-        run_janitor()
+        if "exclude_ids" in inspect.signature(run_janitor).parameters:
+            run_janitor(exclude_ids={episode_id})
+        else:
+            run_janitor()
     except Exception:
         logger.exception("janitor failed")
 
@@ -741,10 +848,10 @@ async def apply_manual_ranges(episode_id: int, ad_dicts: list[dict[str, float]])
         pcm, _sr = load_mono_pcm(audio_path)
         duration = len(pcm) / float(_sr)
     ads = dicts_to_intervals(ad_dicts)
-    clean_path = clean_path_for(episode_id)
     clean_audio_path: str | None = None
     cut_error: str | None = None
     cut_opts = _episode_audio_cut_options(episode_id)
+    clean_path = clean_path_for(episode_id, cut_opts["audio_format"])
     if ads or cut_opts["loudnorm"]:
         cut_and_normalize(
             audio_path,
@@ -755,16 +862,24 @@ async def apply_manual_ranges(episode_id: int, ad_dicts: list[dict[str, float]])
             loudnorm=cut_opts["loudnorm"],
             loudnorm_mode=cut_opts["loudnorm_mode"],
             target_i=cut_opts["target_i"],
+            bitrate=cut_opts["audio_bitrate"],
         )
+        for p in all_clean_paths_for(episode_id):
+            if p != clean_path:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
         clean_audio_path = str(clean_path)
         out_dur = probe_duration(clean_path)
         if out_dur > 0:
             duration = out_dur
     else:
-        try:
-            clean_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for p in all_clean_paths_for(episode_id):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     # Match the normal pipeline: drop the big original once a clean file exists.
     kept_audio: str | None = str(audio_path)
@@ -790,11 +905,11 @@ async def apply_manual_ranges(episode_id: int, ad_dicts: list[dict[str, float]])
 
 
 def clear_for_redetect(episode_id: int, *, clear_transcript: bool = False) -> None:
-    clean = clean_path_for(episode_id)
-    try:
-        clean.unlink(missing_ok=True)
-    except OSError:
-        pass
+    for clean in all_clean_paths_for(episode_id):
+        try:
+            clean.unlink(missing_ok=True)
+        except OSError:
+            pass
     db.update_episode(
         episode_id,
         status="pending",

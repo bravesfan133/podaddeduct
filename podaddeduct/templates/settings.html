@@ -52,7 +52,7 @@
 
   <div class="card">
     <h2>Ad detection</h2>
-    <p class="sub">One Gemini pass over the full transcript finds host-reads and inserts. Caps refuse unsafe “wipe the episode” marks.</p>
+    <p class="sub">Fast primary pass over the full transcript, with optional targeted escalation on missed CTA/disclaimer windows. Caps refuse unsafe “wipe the episode” marks.</p>
     {% if saved == 'gemini' %}<p class="ok">Gemini key saved.</p>{% endif %}
     <form method="post" action="/settings/gemini-key">
       <label>Gemini API key {% if gemini.configured %}<span class="ok">(saved via {{ gemini.source }})</span>{% endif %}</label>
@@ -65,12 +65,19 @@
       <div class="row">
         <div>
           <label>Model</label>
-          <input id="adDetectionModel" name="gemini_model" type="text" value="{{ global_settings.gemini_model }}" placeholder="{{ effective.gemini_model or 'gemini-3.5-flash-lite' }}" />
+          <input id="adDetectionModel" name="gemini_model" type="text" list="geminiModels" value="{{ global_settings.gemini_model }}" placeholder="{{ effective.gemini_model or 'gemini-3.5-flash-lite' }}" />
+          <datalist id="geminiModels">
+            <option value="gemini-3.5-flash-lite"></option>
+            <option value="gemini-4-hydrogen"></option>
+            <option value="gemini-3.8-flash"></option>
+            <option value="gemini-4-neon"></option>
+            <option value="gemini-3.1-flash-lite"></option>
+          </datalist>
         </div>
         <div>
           <label>Thinking level</label>
           <select name="gemini_thinking_level">
-            {% for tl in ('MINIMAL', 'LOW', 'MEDIUM') %}
+            {% for tl in ('MINIMAL', 'LOW', 'MEDIUM', 'HIGH', 'XHIGH') %}
             <option value="{{ tl }}" {% if effective.gemini_thinking_level == tl %}selected{% endif %}>{{ tl }}</option>
             {% endfor %}
           </select>
@@ -78,9 +85,20 @@
         <div>
           <label>Service tier</label>
           <select name="gemini_service_tier">
-            <option value="flex" {% if effective.gemini_service_tier == 'flex' %}selected{% endif %}>flex (50% off — recommended)</option>
+            <option value="flex" {% if effective.gemini_service_tier == 'flex' %}selected{% endif %}>flex (50% off; auto-fallback to standard on 503)</option>
             <option value="standard" {% if effective.gemini_service_tier == 'standard' %}selected{% endif %}>standard</option>
           </select>
+        </div>
+      </div>
+      <div class="row">
+        <div>
+          <label>Escalation model <span class="muted">(targeted second pass; empty = default, <code>off</code> = disable)</span></label>
+          <input name="gemini_escalation_model" type="text" list="escalationModels" value="{{ global_settings.gemini_escalation_model }}" placeholder="{{ effective.gemini_escalation_model or 'gemini-4-hydrogen' }}" />
+          <datalist id="escalationModels">
+            <option value="gemini-4-hydrogen"></option>
+            <option value="gemini-3.8-flash"></option>
+            <option value="off"></option>
+          </datalist>
         </div>
       </div>
       <button type="submit">Save model</button>
@@ -94,13 +112,32 @@
     <form method="post" action="/settings/global">
       <input type="hidden" name="settings_form" value="1" />
       <input type="hidden" name="loudnorm_present" value="1" />
+      <input type="hidden" name="delete_original_present" value="1" />
+      <input type="hidden" name="include_back_catalog_present" value="1" />
       <div class="row">
         <div><label>Prepare at once (episodes)</label><input name="process_recent" type="number" min="1" max="20" value="{{ global_settings.process_recent }}" placeholder="{{ effective.process_recent }}" /></div>
         <div><label>Episodes per feed</label><input name="feed_item_limit" type="number" min="1" max="500" value="{{ global_settings.feed_item_limit }}" placeholder="{{ effective.feed_item_limit }}" /></div>
         <div><label>Shortest ad to cut (sec)</label><input name="min_ad_seconds" type="number" step="0.5" min="1" max="300" value="{{ global_settings.min_ad_seconds }}" placeholder="{{ effective.min_ad_seconds }}" /></div>
       </div>
       <div class="row">
+        <div>
+          <label>Audio format</label>
+          <select name="audio_format">
+            <option value="m4a" {% if effective.audio_format == 'm4a' %}selected{% endif %}>M4A / AAC (recommended — smaller &amp; cleaner)</option>
+            <option value="mp3" {% if effective.audio_format == 'mp3' %}selected{% endif %}>MP3 (legacy compatibility)</option>
+          </select>
+        </div>
+        <div>
+          <label>Audio bitrate</label>
+          <select name="audio_bitrate">
+            {% for br in ('48k', '64k', '96k', '128k') %}
+            <option value="{{ br }}" {% if effective.audio_bitrate == br %}selected{% endif %}>{{ br }}{% if br == '64k' %} (voice sweet spot){% endif %}</option>
+            {% endfor %}
+          </select>
+        </div>
         <div><label>Crossfade at cuts (ms)</label><input name="crossfade_ms" type="number" step="10" min="0" max="500" value="{{ global_settings.crossfade_ms }}" placeholder="{{ effective.crossfade_ms }}" /></div>
+      </div>
+      <div class="row">
         <div><label>Target loudness (LUFS)</label><input name="target_lufs" type="number" step="0.5" min="-30" max="-5" value="{{ global_settings.target_lufs }}" placeholder="{{ effective.target_lufs }}" /></div>
         <div>
           <label>Loudnorm mode</label>
@@ -113,6 +150,9 @@
       <div class="row">
         <div><label><input type="checkbox" name="loudnorm_enabled" value="1" {% if effective.loudnorm_enabled %}checked{% endif %} /> Normalize loudness (<code>loudnorm</code>)</label></div>
         <div><label><input type="checkbox" name="delete_original_after_cut" value="1" {% if effective.delete_original_after_cut %}checked{% endif %} /> Delete originals after cutting</label></div>
+      </div>
+      <div class="row">
+        <div><label><input type="checkbox" name="include_back_catalog" value="1" {% if effective.include_back_catalog %}checked{% endif %} /> Include full back catalog in RSS <span class="muted">(for Pocket Casts / cross-platform players; keep off for Overcast)</span></label></div>
       </div>
       <button type="submit">Save</button>
       {% if saved == 'settings' %}<span class="ok">Saved.</span>{% endif %}

@@ -12,7 +12,13 @@ from .base import (
     snap_spans_to_silence,
 )
 from .gemini_decisions import GeminiDecisionsDetector
-from .gemini_hydrogen import GeminiHybridDetector, GeminiHydrogenDetector
+from .gemini_hydrogen import (
+    GeminiHybridDetector,
+    GeminiHydrogenDetector,
+    _supports_temperature,
+    escalate_suspicious_windows,
+    find_suspicious_uncut_windows,
+)
 
 BACKEND_ALIASES: dict[str, str] = {
     "a": "adtagger",
@@ -103,5 +109,7 @@ __all__ = [
     "Word",
     "canonical_backend_name",
     "create_detector",
+    "escalate_suspicious_windows",
+    "find_suspicious_uncut_windows",
     "snap_spans_to_silence",
 ]

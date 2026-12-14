@@ -372,6 +372,9 @@ def snap_spans_to_silence(
     window: float = 2.0,
     early_clamp: float = 3.0,
     late_clamp: float = 3.0,
+    first_seg_id: int | None = None,
+    last_seg_id: int | None = None,
+    edge_music_clamp: float = 30.0,
 ) -> list[AdSpan]:
     """Snap ad span boundaries to nearby silence gaps (or RMS valleys if needed)."""
     if not spans:
@@ -387,7 +390,21 @@ def snap_spans_to_silence(
         start = max(0.0, span.start)
         end = min(duration, span.end) if duration > 0 else span.end
 
-        if start <= early_clamp:
+        starts_at_first_seg = (
+            first_seg_id is not None
+            and bool(span.segment_ids)
+            and span.segment_ids[0] == first_seg_id
+            and start <= edge_music_clamp
+        )
+        ends_at_last_seg = (
+            last_seg_id is not None
+            and bool(span.segment_ids)
+            and span.segment_ids[-1] == last_seg_id
+            and duration > 0
+            and (duration - end) <= edge_music_clamp
+        )
+
+        if start <= early_clamp or starts_at_first_seg:
             new_start = 0.0
         else:
             sil_start = _nearest_silence_edge(start, silence_gaps, prefer="before", window=window)
@@ -404,7 +421,7 @@ def snap_spans_to_silence(
             else:
                 new_start = start
 
-        if duration > 0 and end >= duration - late_clamp:
+        if (duration > 0 and end >= duration - late_clamp) or ends_at_last_seg:
             new_end = duration
         else:
             sil_end = _nearest_silence_edge(end, silence_gaps, prefer="after", window=window)

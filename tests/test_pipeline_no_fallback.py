@@ -314,3 +314,119 @@ def test_stats_page_and_api_stats(tmp_path, monkeypatch):
         assert data["totals"]["cost_usd"] == pytest.approx(0.0042)
         assert data["shows"][0]["slug"] == feed.slug
         assert data["recent"][0]["model"] == "gemini-3.5-flash-lite"
+
+
+def test_recut_saved_falls_back_to_redetect_on_dai_duration_drift(tmp_path, monkeypatch):
+    import asyncio
+    from podaddeduct.download import complete_marker_for
+
+    _, ep, raw_mp3 = _setup(tmp_path, monkeypatch)
+    # Case A: abs(dur - orig_dur) > 5.0 even when max_ad_end <= dur.
+    old_marks = [{"start": 100.0, "end": 160.0, "sponsor": "DAI"}]
+    metrics = {"original_duration_seconds": 2300.0}
+    raw_mp3.write_bytes(b"FAKE_SHORT_DAI")
+    complete_marker_for(raw_mp3).write_bytes(b"1")
+    db.update_episode(
+        ep.id,
+        audio_path=str(raw_mp3),
+        clean_audio_path=None,
+        ad_ranges_json=json.dumps(old_marks),
+        metrics_json=json.dumps(metrics),
+        status="pending",
+    )
+
+    called = {"recut": 0, "detect": 0}
+    monkeypatch.setattr(process, "probe_duration", lambda p: 1800.0)
+    monkeypatch.setattr(
+        process,
+        "_recut_saved",
+        lambda *a, **kw: called.__setitem__("recut", called["recut"] + 1),
+    )
+    monkeypatch.setattr(
+        process,
+        "_detect_and_cut",
+        lambda *a, **kw: called.__setitem__("detect", called["detect"] + 1),
+    )
+
+    asyncio.run(process.process_episode(ep.id))
+    assert called["recut"] == 0
+    assert called["detect"] == 1
+
+    # Case B: max_ad_end > dur + 2.0 even without original_duration_seconds stored.
+    db.update_episode(
+        ep.id,
+        ad_ranges_json=json.dumps([{"start": 2100.0, "end": 2200.0}]),
+        metrics_json="{}",
+        status="pending",
+    )
+    asyncio.run(process.process_episode(ep.id))
+    assert called["recut"] == 0
+    assert called["detect"] == 2
+
+
+def test_delete_episode_route_and_back_catalog_rss_toggle(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    from podaddeduct.app import app
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    (tmp_path / "audio").mkdir(exist_ok=True)
+    db.init_db()
+    feed = db.create_feed(slug="cat", upstream_url="https://example.com/cat.xml", title="Catalog")
+    ep_ready = db.upsert_episode(
+        feed.id,
+        guid="r1",
+        title="Ready Ep",
+        enclosure_url="https://example.com/r1.mp3",
+        pub_date="Tue, 02 Jan 2025 00:00:00 GMT",
+    )
+    ep_pending = db.upsert_episode(
+        feed.id,
+        guid="p1",
+        title="Old Back Catalog Ep",
+        enclosure_url="https://example.com/p1.mp3",
+        pub_date="Mon, 01 Jan 2025 00:00:00 GMT",
+    )
+    ep_dismiss = db.upsert_episode(
+        feed.id,
+        guid="d1",
+        title="Dismissed Ep",
+        enclosure_url="https://example.com/d1.mp3",
+        pub_date="Wed, 03 Jan 2025 00:00:00 GMT",
+    )
+    clean = tmp_path / "audio" / f"{ep_ready.id}.clean.m4a"
+    clean.write_bytes(b"m4a" * 20)
+    db.update_episode(ep_ready.id, clean_audio_path=str(clean), status="ready", duration_seconds=60.0)
+    clean_d = tmp_path / "audio" / f"{ep_dismiss.id}.clean.m4a"
+    clean_d.write_bytes(b"del" * 20)
+    db.update_episode(ep_dismiss.id, clean_audio_path=str(clean_d), status="ready", duration_seconds=60.0)
+
+    with TestClient(app) as client:
+        # Default feed includes Ready only (excludes pending & dismissed).
+        r1 = client.get(f"/feeds/{feed.slug}.xml")
+        assert r1.status_code == 200
+        assert "Ready Ep" in r1.text
+        assert "Old Back Catalog Ep" not in r1.text
+
+        # Delete episode via API -> dismissed and excluded everywhere.
+        r_del = client.delete(f"/api/episodes/{ep_dismiss.id}")
+        assert r_del.status_code == 200
+        assert r_del.json()["status"] == "dismissed"
+        assert not clean_d.exists()
+
+        # Enable include_back_catalog on this show -> pending appears, dismissed stays hidden.
+        r_set = client.post(
+            f"/shows/{feed.slug}/settings",
+            data={"keep_last": "5", "include_back_catalog": "true"},
+            follow_redirects=False,
+        )
+        assert r_set.status_code == 303
+        r2 = client.get(f"/feeds/{feed.slug}.xml")
+        assert r2.status_code == 200
+        assert "Ready Ep" in r2.text
+        assert "Old Back Catalog Ep" in r2.text
+        assert "Dismissed Ep" not in r2.text
+
+        # Delete via web POST route too.
+        r_post_del = client.post(f"/episodes/{ep_pending.id}/delete", follow_redirects=False)
+        assert r_post_del.status_code == 303
+        assert db.get_episode(ep_pending.id).status == "dismissed"

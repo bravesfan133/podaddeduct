@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -13,9 +14,108 @@ from .intervals import Interval, invert_ranges, merge_intervals
 
 logger = logging.getLogger("podaddeduct.cut")
 
+_aac_encoder_cache: dict[str, str] = {}
 
-def clean_path_for(episode_id: int) -> Path:
-    return settings.audio_dir / f"{episode_id}.clean.mp3"
+
+def audio_mime_for_path(path: Path | str | None, *, fallback_format: str = "mp3") -> str:
+    """Return MIME type matching the served file suffix (or configured fallback format)."""
+    if path is not None:
+        ext = Path(path).suffix.lower()
+        if ext in {".m4a", ".mp4", ".aac"}:
+            return "audio/mp4"
+        if ext in {".opus", ".ogg"}:
+            return "audio/ogg"
+        if ext == ".mp3":
+            return "audio/mpeg"
+    fmt = (fallback_format or "mp3").strip().lower()
+    if fmt in {"m4a", "aac", "mp4"}:
+        return "audio/mp4"
+    return "audio/mpeg"
+
+
+def clean_path_for(episode_id: int, audio_format: str | None = None) -> Path:
+    fmt = (audio_format or "").strip().lower()
+    if not fmt:
+        try:
+            from . import db
+
+            fmt = (db.runtime_str("audio_format") or settings.audio_format or "m4a").strip().lower()
+        except Exception:
+            fmt = (settings.audio_format or "m4a").strip().lower()
+    ext = "m4a" if fmt in {"m4a", "aac", "mp4"} else "mp3"
+    return settings.audio_dir / f"{episode_id}.clean.{ext}"
+
+
+def all_clean_paths_for(episode_id: int) -> list[Path]:
+    """All possible clean and partial clean paths (across formats) for an episode."""
+    return [
+        settings.audio_dir / f"{episode_id}.clean.mp3",
+        settings.audio_dir / f"{episode_id}.clean.partial.mp3",
+        settings.audio_dir / f"{episode_id}.clean.m4a",
+        settings.audio_dir / f"{episode_id}.clean.partial.m4a",
+    ]
+
+
+def _has_valid_attached_pic(path: Path) -> bool:
+    """Return True only when v:0 is a valid cover image with positive dimensions."""
+    ffprobe = find_ffprobe()
+    if not ffprobe or not path.exists():
+        return False
+    proc = subprocess.run(
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=codec_name,width,height",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    try:
+        data = json.loads(proc.stdout or "{}")
+        streams = data.get("streams") or []
+    except json.JSONDecodeError:
+        return False
+    if not streams:
+        return False
+    st = streams[0]
+    codec = str(st.get("codec_name") or "").lower()
+    try:
+        w = int(st.get("width") or 0)
+        h = int(st.get("height") or 0)
+    except (TypeError, ValueError):
+        return False
+    return w > 0 and h > 0 and codec in {"mjpeg", "jpeg", "png"}
+
+
+def _preferred_aac_encoder(ffmpeg: str) -> str:
+    """Prefer Apple AudioToolbox hardware/native AAC encoder when available, else built-in aac."""
+    cached = _aac_encoder_cache.get(ffmpeg)
+    if cached:
+        return cached
+    enc = "aac"
+    try:
+        proc = subprocess.run(
+            [ffmpeg, "-hide_banner", "-encoders"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0 and re.search(r"^\s*A\S*\s+aac_at\b", proc.stdout or "", re.MULTILINE):
+            enc = "aac_at"
+    except OSError:
+        pass
+    _aac_encoder_cache[ffmpeg] = enc
+    return enc
 
 
 def find_ffmpeg() -> str:
@@ -465,51 +565,88 @@ def cut_and_normalize(
     )
 
     tmp = dest.with_name(dest.stem + ".partial" + dest.suffix)
-    cmd = [ffmpeg, "-hide_banner", "-y"]
-    if threads > 0:
-        cmd.extend(["-threads", str(threads)])
-    # Use -vn on input 0 (audio filtergraph) and a separate input 1 for attached_pic/ID3 metadata.
-    # In FFmpeg 9+, mapping 0:v? from the same input as multi-atrim/acrossfade causes premature EOF truncation.
-    cmd.extend(
-        [
-            "-vn",
-            "-i",
-            str(src),
-            "-i",
-            str(src),
-            "-filter_complex",
-            filt,
-            "-map",
-            "[outa]",
-            "-map",
-            "1:v?",
-            "-c:a",
-            "libmp3lame",
-            "-b:a",
-            bitrate,
-            "-ar",
-            str(sample_rate),
-            "-c:v",
-            "copy",
-            "-map_metadata",
-            "1",
-            "-id3v2_version",
-            "3",
-        ]
-    )
-    if strip_chapters:
-        cmd.extend(["-map_chapters", "-1"])
-    cmd.append(str(tmp))
+    is_m4a = dest.suffix.lower() in {".m4a", ".mp4", ".aac"}
+    aac_enc = _preferred_aac_encoder(ffmpeg) if is_m4a else "libmp3lame"
+    include_pic = _has_valid_attached_pic(src)
+
+    def _build_cmd(with_pic: bool) -> list[str]:
+        c = [ffmpeg, "-hide_banner", "-y"]
+        if threads > 0:
+            c.extend(["-threads", str(threads)])
+        # Use -vn on input 0 (audio filtergraph) and a separate input 1 for attached_pic/metadata.
+        # In FFmpeg 9+, mapping 0:v? from the same input as multi-atrim/acrossfade causes premature EOF truncation.
+        c.extend(
+            [
+                "-vn",
+                "-i",
+                str(src),
+                "-i",
+                str(src),
+                "-filter_complex",
+                filt,
+                "-map",
+                "[outa]",
+            ]
+        )
+        if with_pic:
+            c.extend(["-map", "1:v:0", "-c:v", "copy"])
+            if is_m4a:
+                c.extend(["-disposition:v:0", "attached_pic"])
+        if is_m4a:
+            c.extend(
+                [
+                    "-c:a",
+                    aac_enc,
+                    "-b:a",
+                    bitrate,
+                    "-ar",
+                    str(sample_rate),
+                    "-movflags",
+                    "+faststart",
+                ]
+            )
+        else:
+            c.extend(
+                [
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    bitrate,
+                    "-ar",
+                    str(sample_rate),
+                    "-id3v2_version",
+                    "3",
+                ]
+            )
+        c.extend(["-map_metadata", "1"])
+        if strip_chapters:
+            c.extend(["-map_chapters", "-1"])
+        c.append(str(tmp))
+        return c
 
     logger.info(
-        "ffmpeg cut_and_normalize %s -> %s (%d spans, crossfade=%.0fms, loudnorm=%s)",
+        "ffmpeg cut_and_normalize %s -> %s (%d spans, crossfade=%.0fms, loudnorm=%s, codec=%s@%s)",
         src.name,
         dest.name,
         len(content),
         crossfade_ms,
         loudnorm_mode if loudnorm else "off",
+        aac_enc if is_m4a else "libmp3lame",
+        bitrate,
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(_build_cmd(include_pic), capture_output=True, text=True, check=False)
+    if proc.returncode != 0 and include_pic:
+        err_low = (proc.stderr or "").lower()
+        if any(tok in err_low for tok in ("dimensions not set", "could not write header", "invalid argument", "attached_pic")):
+            logger.warning(
+                "ffmpeg cut_and_normalize failed with cover art (%s); retrying without attached_pic",
+                src.name,
+            )
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            proc = subprocess.run(_build_cmd(False), capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         try:
             tmp.unlink(missing_ok=True)

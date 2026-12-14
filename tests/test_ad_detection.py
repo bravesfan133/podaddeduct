@@ -221,3 +221,39 @@ def test_settings_save_gemini_model(tmp_path, monkeypatch):
         )
         assert r.status_code == 303
     assert db.runtime_str("gemini_model") == "gemini-3.5-flash"
+
+
+def test_filter_max_duration_allows_multi_sponsor_pods_drops_runaway():
+    from podaddeduct.seed import filter_max_duration
+
+    kept = filter_max_duration(
+        [Interval(400.0, 605.0), Interval(1200.0, 1620.0)],
+        duration=3600.0,
+    )
+    assert kept == [Interval(400.0, 605.0)]
+
+
+def test_evaluate_cut_guards_allows_short_ad_heavy_episode_refuses_wipe():
+    from podaddeduct.seed import evaluate_cut_guards
+
+    # 48% ads (432s of 900s) leaving 468s on a 15-min show -> allowed.
+    ok_short = evaluate_cut_guards([Interval(0.0, 120.0), Interval(400.0, 712.0)], 900.0)
+    assert ok_short.ok is True
+
+    # >55% ads on a short show -> refused.
+    bad_short = evaluate_cut_guards([Interval(0.0, 520.0)], 900.0)
+    assert bad_short.ok is False
+
+    # >50% ads on a 60-min show -> refused.
+    bad_long = evaluate_cut_guards([Interval(200.0, 2100.0)], 3600.0)
+    assert bad_long.ok is False
+
+
+def test_effective_min_ad_seconds_allows_short_real_ads(tmp_path, monkeypatch):
+    from podaddeduct.seed import effective_min_ad_seconds
+
+    _setup(tmp_path, monkeypatch)
+    assert effective_min_ad_seconds() == 8.0
+    assert effective_min_ad_seconds(7.0) == 7.0
+    db.set_global_settings({"min_ad_seconds": "10.0"})
+    assert effective_min_ad_seconds() == 10.0

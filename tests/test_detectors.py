@@ -469,3 +469,233 @@ def test_bare_prompt_flex_tier_flash_lite_pricing_and_dynamic_registry(tmp_path:
     expected = (100_000 * 0.25 + 300 * 1.50) * 0.5 / 1_000_000.0
     assert abs(rep.estimated_cost_usd - expected) < 1e-8
     assert len(rep.spans) == 1
+
+
+def test_hydrogen_omits_temperature_on_gemini_4_and_38_flash(tmp_path):
+    from podaddeduct.detectors.gemini_hydrogen import _effective_thinking_level, _supports_temperature
+
+    assert _supports_temperature("gemini-4-hydrogen") is False
+    assert _supports_temperature("gemini-3.8-flash") is False
+    assert _supports_temperature("gemini-3.5-flash-lite") is True
+    assert _effective_thinking_level("gemini-4-hydrogen", "MINIMAL") == "LOW"
+    assert _effective_thinking_level("gemini-3.8-flash", "MINIMAL") == "LOW"
+
+    det = GeminiHydrogenDetector(
+        model="gemini-4-hydrogen",
+        thinking_level="MINIMAL",
+        service_tier="flex",
+        prompt_format="bare",
+        api_key="AIza-test",
+    )
+    assert det.thinking_level == "LOW"
+
+    audio = tmp_path / "ep_g4.mp3"
+    audio.write_bytes(b"mp3")
+    ctx = DetectionContext(transcript=_sample_transcript(8))
+
+    seen_cfgs: list = []
+    fake_resp = SimpleNamespace(
+        parsed=HydrogenAdResponse(ads=[]),
+        text='{"ads": []}',
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=1000,
+            cached_content_token_count=0,
+            candidates_token_count=20,
+            thoughts_token_count=0,
+        ),
+    )
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            seen_cfgs.append(config)
+            return fake_resp
+
+    with patch.object(det, "_build_client", return_value=SimpleNamespace(models=FakeModels())):
+        det.detect_with_report(audio, context=ctx)
+
+    assert len(seen_cfgs) == 1
+    assert getattr(seen_cfgs[0], "temperature", None) is None
+    assert str(seen_cfgs[0].thinking_config.thinking_level).upper().endswith("LOW")
+
+
+def test_hydrogen_flex_falls_back_to_standard_on_503(tmp_path, monkeypatch):
+    import podaddeduct.detectors.gemini_hydrogen as gh_mod
+
+    monkeypatch.setattr(gh_mod.time, "sleep", lambda *a, **kw: None)
+    det = GeminiHydrogenDetector(
+        model="gemini-4-hydrogen",
+        thinking_level="LOW",
+        service_tier="flex",
+        prompt_format="bare",
+        api_key="AIza-test",
+        max_retries=3,
+    )
+    audio = tmp_path / "ep_503.mp3"
+    audio.write_bytes(b"mp3")
+    ctx = DetectionContext(transcript=_sample_transcript(10))
+
+    tiers_seen: list[str] = []
+    fake_resp = SimpleNamespace(
+        parsed=HydrogenAdResponse(
+            ads=[
+                HydrogenAdItem(
+                    start_segment_id=3,
+                    end_segment_id=5,
+                    ad_type="host_read",
+                    sponsor="Acme Sleep",
+                    confidence=0.95,
+                    reason="Sponsor pitch",
+                )
+            ]
+        ),
+        text="",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=100_000,
+            cached_content_token_count=0,
+            candidates_token_count=100,
+            thoughts_token_count=0,
+        ),
+    )
+
+    class FakeModels:
+        def generate_content(self, *, model, contents, config):
+            tier = str(getattr(config, "service_tier", None) or "standard").lower()
+            tiers_seen.append(tier)
+            if "flex" in tier:
+                raise RuntimeError("503 UNAVAILABLE")
+            return fake_resp
+
+    with patch.object(det, "_build_client", return_value=SimpleNamespace(models=FakeModels())):
+        rep = det.detect_with_report(audio, context=ctx)
+
+    assert len([t for t in tiers_seen if "flex" in t]) == 2
+    assert tiers_seen[-1] == "standard"
+    assert rep.metadata["service_tier"] == "standard"
+    # Standard pricing on gemini-4-hydrogen: (100k * 1.50 + 100 * 7.50) / 1e6 = 0.15075
+    expected = (100_000 * 1.50 + 100 * 7.50) / 1_000_000.0
+    assert abs(rep.estimated_cost_usd - expected) < 1e-8
+    assert len(rep.spans) == 1
+
+
+def test_snap_spans_clamps_segment_zero_preroll_music_bed():
+    from podaddeduct.detectors.base import snap_spans_to_silence
+
+    spans = [
+        AdSpan(start=18.2, end=50.0, segment_ids=[0, 1, 2], sponsor="Pre"),
+        AdSpan(start=200.0, end=230.0, segment_ids=[5, 6], sponsor="Mid"),
+        AdSpan(start=560.0, end=588.0, segment_ids=[9, 10], sponsor="Post"),
+    ]
+    snapped = snap_spans_to_silence(
+        spans,
+        [],
+        "",
+        600.0,
+        first_seg_id=0,
+        last_seg_id=10,
+        edge_music_clamp=30.0,
+    )
+    assert snapped[0].start == 0.0
+    assert snapped[1].start == 200.0
+    assert snapped[2].end == 600.0
+
+
+def test_hybrid_escalation_skips_clean_and_catches_missed_ctas(tmp_path):
+    from podaddeduct.detectors.gemini_hydrogen import escalate_suspicious_windows
+
+    audio = tmp_path / "hybrid.mp3"
+    audio.write_bytes(b"mp3")
+
+    # (a) No uncut CTA cues and no dropped_oversized -> escalation is skipped cleanly.
+    tx_clean = _sample_transcript(10)
+    tx_clean.segments[3].text = "Clean topic segment 3."
+    tx_clean.segments[4].text = "Clean topic segment 4."
+    tx_clean.segments[5].text = "Clean topic segment 5."
+    base_clean = DetectionReport(
+        backend="gemini-3.5-flash-lite(minimal)",
+        spans=[],
+        runtime_seconds=1.0,
+        estimated_cost_usd=0.002,
+        model="gemini-3.5-flash-lite",
+        metadata={},
+    )
+    called = {"count": 0}
+
+    def _boom_factory(**kw):
+        called["count"] += 1
+        raise AssertionError("Should not invoke escalation when no suspicious cues exist")
+
+    out_clean = escalate_suspicious_windows(
+        audio,
+        tx_clean,
+        base_clean,
+        detector_factory=_boom_factory,
+    )
+    assert called["count"] == 0
+    assert out_clean is base_clean
+
+    # (b) Uncut segment with promo code CTA -> invokes escalation ONLY on flagged window and merges result.
+    tx_miss = _sample_transcript(50)
+    tx_miss.segments[30].text = "Try Kalshi today and use code RUBEN for twenty dollars."
+    tx_miss.segments[31].text = "Must be 21+ to trade, visit kalshi.com."
+    tx_miss.silence_gaps.extend([Interval(149.6, 150.1), Interval(159.7, 160.2)])
+    base_miss = DetectionReport(
+        backend="gemini-3.5-flash-lite(minimal)",
+        spans=[AdSpan(start=15.0, end=29.8, confidence=0.95, sponsor="Acme Sleep", segment_ids=[3, 4, 5])],
+        runtime_seconds=1.0,
+        input_tokens=5000,
+        output_tokens=100,
+        estimated_cost_usd=0.002,
+        model="gemini-3.5-flash-lite",
+        metadata={},
+    )
+
+    seen_prompts: list[str] = []
+    esc_resp = SimpleNamespace(
+        parsed=HydrogenAdResponse(
+            ads=[
+                HydrogenAdItem(
+                    start_segment_id=30,
+                    end_segment_id=31,
+                    ad_type="host_read",
+                    sponsor="Kalshi",
+                    confidence=0.92,
+                    reason="Promo code CTA",
+                )
+            ]
+        ),
+        text="",
+        usage_metadata=SimpleNamespace(
+            prompt_token_count=2000,
+            cached_content_token_count=0,
+            candidates_token_count=80,
+            thoughts_token_count=20,
+        ),
+    )
+
+    class EscDet:
+        def __init__(self, **kw):
+            self.service_tier = kw.get("service_tier", "flex")
+            self._last_service_tier = self.service_tier
+
+        def _build_client(self):
+            return object()
+
+        def _generate_structured(self, client, *, system_instruction, user_content, schema):
+            seen_prompts.append(user_content)
+            return esc_resp.parsed, esc_resp
+
+    out_caught = escalate_suspicious_windows(
+        audio,
+        tx_miss,
+        base_miss,
+        escalation_model="gemini-4-hydrogen",
+        service_tier="flex",
+        min_span_seconds=8.0,
+        detector_factory=EscDet,
+    )
+    assert len(seen_prompts) == 1
+    assert "30: Try Kalshi today" in seen_prompts[0]
+    assert "0: Segment number 0 content." not in seen_prompts[0]
+    assert [sp.sponsor for sp in out_caught.spans] == ["Acme Sleep", "Kalshi"]
+    assert out_caught.metadata["escalation_added"] == 1
+    assert out_caught.estimated_cost_usd > base_miss.estimated_cost_usd

@@ -197,6 +197,12 @@ def init_db() -> None:
         # Stale worker kill (e.g. server restart mid-STT) leaves 'processing' forever —
         # reset to pending so next feed view / worker run retries.
         conn.execute("UPDATE episodes SET status = 'pending', error = NULL WHERE status = 'working' OR status = 'processing'")
+    try:
+        from . import process
+
+        process.clear_ondemand()
+    except Exception:
+        pass
 
 
 @contextmanager
@@ -405,7 +411,7 @@ def _episode_filter_sql(feed_id: int, status_filter: str | None) -> tuple[str, t
     if filt == "ready":
         return "feed_id = ? AND status IN ('ready', 'manual')", (feed_id,)
     if filt == "pending":
-        return "feed_id = ? AND status NOT IN ('ready', 'manual')", (feed_id,)
+        return "feed_id = ? AND status NOT IN ('ready', 'manual', 'dismissed')", (feed_id,)
     return "feed_id = ?", (feed_id,)
 
 
@@ -551,10 +557,10 @@ def upsert_episodes_batch(feed_id: int, items: list[dict]) -> list[Episode]:
                     WHEN episodes.enclosure_url != excluded.enclosure_url THEN '[]'
                     ELSE episodes.ad_ranges_json END,
                 status = CASE
-                    WHEN episodes.enclosure_url != excluded.enclosure_url THEN 'pending'
+                    WHEN episodes.enclosure_url != excluded.enclosure_url AND episodes.status != 'dismissed' THEN 'pending'
                     ELSE episodes.status END,
                 error = CASE
-                    WHEN episodes.enclosure_url != excluded.enclosure_url THEN NULL
+                    WHEN episodes.enclosure_url != excluded.enclosure_url AND episodes.status != 'dismissed' THEN NULL
                     ELSE episodes.error END
             """,
             [
@@ -629,6 +635,8 @@ DEFAULT_FEED_SETTINGS: dict[str, Any] = {
     # None = inherit the global keep_last_n. New shows always inherit;
     # clearing the field on the show page reverts to inherit.
     "keep_last": None,  # how many recent cleaned episodes to keep
+    # None = inherit global include_back_catalog.
+    "include_back_catalog": None,
 }
 
 
@@ -637,6 +645,10 @@ def global_keep_last() -> int:
         return max(1, int(get_global_settings().get("keep_last_n") or 5))
     except ValueError:
         return 5
+
+
+def global_include_back_catalog() -> bool:
+    return runtime_bool("include_back_catalog")
 
 
 def get_feed_settings(feed: Feed) -> dict[str, Any]:
@@ -651,6 +663,8 @@ def get_feed_settings(feed: Feed) -> dict[str, Any]:
                 merged[k] = v
     if merged.get("keep_last") is None:
         merged["keep_last"] = global_keep_last()
+    if merged.get("include_back_catalog") is None:
+        merged["include_back_catalog"] = global_include_back_catalog()
     return merged
 
 
@@ -661,6 +675,15 @@ def feed_keep_last_raw(feed: Feed) -> Any:
     except json.JSONDecodeError:
         return None
     return data.get("keep_last") if isinstance(data, dict) else None
+
+
+def feed_back_catalog_raw(feed: Feed) -> Any:
+    """The show's own include_back_catalog override, or None when inheriting."""
+    try:
+        data = json.loads(feed.settings_json or "{}")
+    except json.JSONDecodeError:
+        return None
+    return data.get("include_back_catalog") if isinstance(data, dict) else None
 
 
 def update_feed_settings(feed_id: int, updates: dict[str, Any]) -> Feed:
@@ -712,9 +735,10 @@ def delete_feed(feed_id: int) -> None:
         except OSError:
             pass
         try:
-            from .cut import clean_path_for
+            from .cut import all_clean_paths_for
 
-            clean_path_for(ep.id).unlink(missing_ok=True)
+            for clean_p in all_clean_paths_for(ep.id):
+                clean_p.unlink(missing_ok=True)
         except OSError:
             pass
     with connect() as conn:
@@ -742,12 +766,16 @@ GLOBAL_DEFAULTS: dict[str, str] = {
     "silence_snap_window": "",
     "delete_original_after_cut": "",
     "auto_prepare_latest": "",
+    "include_back_catalog": "",
     # Ad detection (Gemini)
     "gemini_model": "",
     "gemini_thinking_level": "",
     "gemini_service_tier": "",
+    "gemini_escalation_model": "",
     # Audio cutting & loudness normalization
     "crossfade_ms": "",
+    "audio_format": "",
+    "audio_bitrate": "",
     "loudnorm_enabled": "",
     "loudnorm_mode": "",
     "target_lufs": "",
@@ -770,10 +798,14 @@ _RUNTIME_ATTRS: dict[str, str] = {
     "silence_snap_window": "silence_snap_window",
     "delete_original_after_cut": "delete_original_after_cut",
     "auto_prepare_latest": "auto_prepare_latest",
+    "include_back_catalog": "include_back_catalog",
     "gemini_model": "gemini_model",
     "gemini_thinking_level": "gemini_thinking_level",
     "gemini_service_tier": "gemini_service_tier",
+    "gemini_escalation_model": "gemini_escalation_model",
     "crossfade_ms": "crossfade_ms",
+    "audio_format": "audio_format",
+    "audio_bitrate": "audio_bitrate",
     "loudnorm_enabled": "loudnorm_enabled",
     "loudnorm_mode": "loudnorm_mode",
     "target_lufs": "target_lufs",

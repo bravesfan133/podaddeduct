@@ -28,7 +28,15 @@ def merge_intervals(intervals: list[Interval], gap: float = 0.35) -> list[Interv
 
 
 def invert_ranges(ads: list[Interval], duration: float) -> list[Interval]:
-    ads = merge_intervals([a for a in ads if a.end > a.start])
+    if duration <= 0:
+        return []
+    clamped: list[Interval] = []
+    for a in ads:
+        s = max(0.0, min(duration, float(a.start)))
+        e = max(0.0, min(duration, float(a.end)))
+        if e > s:
+            clamped.append(Interval(s, e))
+    ads = merge_intervals(clamped)
     content: list[Interval] = []
     cursor = 0.0
     for ad in ads:

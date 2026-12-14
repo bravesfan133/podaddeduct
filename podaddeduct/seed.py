@@ -30,10 +30,10 @@ AD_PAD_END_SECONDS = 0.6
 NEARBY_AD_GAP_SECONDS = 15.0
 HEURISTIC_MERGE_GAP_SECONDS = 8.0
 SILENCE_SNAP_WINDOW_SECONDS = 2.0
-# No real podcast ad is a 4–7s keyword sentence — reject micro-cuts.
-MIN_AD_CUT_SECONDS = 15.0
-# Real ads are short; a 51-minute "ad" is a model miss.
-MAX_AD_CUT_SECONDS = 180.0
+# No real podcast ad is a 4–6s blip — reject micro-cuts while keeping 8–14s reads.
+MIN_AD_CUT_SECONDS = 7.0
+# Multi-sponsor commercial pods can run 3–5 min; drop runaway model misses >6 min.
+MAX_AD_CUT_SECONDS = 360.0
 # Refuse to cut when marked ads would wipe most of the episode.
 MAX_AD_COVERAGE = 0.35
 MIN_REMAINING_SECONDS = 600.0
@@ -552,16 +552,6 @@ def evaluate_cut_guards(
     ad_time = sum(r.duration for r in ranges)
     remaining = duration - ad_time
     coverage = ad_time / duration
-    if coverage > max_coverage and remaining < min_remaining:
-        return CutGuardResult(
-            ok=False,
-            ranges=ranges,
-            reason=(
-                f"Ad detection marked {coverage:.0%} of this episode "
-                f"({ad_time / 60:.0f} min of ads in a {duration / 60:.0f} min show). "
-                "Original kept — not cutting. Re-check or fix marks by hand."
-            ),
-        )
     if remaining < 60.0 and duration >= 300.0:
         return CutGuardResult(
             ok=False,
@@ -569,6 +559,29 @@ def evaluate_cut_guards(
             reason=(
                 f"Ad detection would leave only {remaining:.0f}s of a "
                 f"{duration / 60:.0f} min episode. Original kept — not cutting."
+            ),
+        )
+    if duration < 1800.0:
+        # Short shows (<30m) commonly carry pre/mid/post dynamic pods totaling 40-50%.
+        if coverage > 0.55 or (coverage > max_coverage and remaining < 180.0):
+            return CutGuardResult(
+                ok=False,
+                ranges=ranges,
+                reason=(
+                    f"Ad detection marked {coverage:.0%} of this episode "
+                    f"({ad_time / 60:.0f} min of ads in a {duration / 60:.0f} min show). "
+                    "Original kept — not cutting. Re-check or fix marks by hand."
+                ),
+            )
+        return CutGuardResult(ok=True, ranges=ranges)
+    if coverage > 0.50 or (coverage > max_coverage and remaining < min_remaining):
+        return CutGuardResult(
+            ok=False,
+            ranges=ranges,
+            reason=(
+                f"Ad detection marked {coverage:.0%} of this episode "
+                f"({ad_time / 60:.0f} min of ads in a {duration / 60:.0f} min show). "
+                "Original kept — not cutting. Re-check or fix marks by hand."
             ),
         )
     return CutGuardResult(ok=True, ranges=ranges)

@@ -15,11 +15,12 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import db
-from .cut import clean_path_for
+from .cut import all_clean_paths_for
 
 logger = logging.getLogger("podaddeduct.retain")
 
@@ -36,7 +37,7 @@ def _parse_dt(value: str | None) -> datetime | None:
     return dt
 
 
-def _drop_files(ep: db.Episode, *, reason: str) -> bool:
+def _unlink_episode_files(ep: db.Episode) -> bool:
     from .download import complete_marker_for
 
     removed = False
@@ -47,21 +48,24 @@ def _drop_files(ep: db.Episode, *, reason: str) -> bool:
     for p in paths:
         if p:
             try:
-                Path(p).unlink(missing_ok=True)
-                removed = True
+                p_obj = Path(p)
+                if p_obj.exists():
+                    p_obj.unlink()
+                    removed = True
             except OSError:
                 pass
-    # Also drop stray sidecars for this episode id.
-    for extra in (
-        clean_path_for(ep.id),
-        clean_path_for(ep.id).with_name(f"{ep.id}.clean.partial.mp3"),
-    ):
+    for extra in all_clean_paths_for(ep.id):
         try:
             if extra.exists():
                 extra.unlink()
                 removed = True
         except OSError:
             pass
+    return removed
+
+
+def _drop_files(ep: db.Episode, *, reason: str) -> bool:
+    removed = _unlink_episode_files(ep)
     # Keep ad marks + transcript; reset to pending so next play re-cuts fast.
     db.update_episode(
         ep.id,
@@ -75,7 +79,66 @@ def _drop_files(ep: db.Episode, *, reason: str) -> bool:
     return removed
 
 
-def run_janitor() -> dict:
+def dismiss_episode(episode_id: int) -> db.Episode | None:
+    """Delete local audio files for an episode and hide it from feeds/auto-queue."""
+    ep = db.get_episode(episode_id)
+    if not ep:
+        return None
+    if ep.status == "working":
+        return ep
+    _unlink_episode_files(ep)
+    try:
+        from . import process
+
+        process.clear_ondemand(ep.id)
+    except Exception:
+        pass
+    updated = db.update_episode(
+        ep.id,
+        audio_path=None,
+        clean_audio_path=None,
+        size_bytes=0,
+        status="dismissed",
+        error=None,
+    )
+    logger.info("dismissed episode %s (%s)", ep.id, ep.title[:60])
+    return updated
+
+
+def _prune_old_transcripts(protected_ids: set[int], *, max_age_days: int = 30) -> int:
+    from .config import settings
+
+    tdir = settings.transcripts_dir
+    if max_age_days <= 0 or not tdir.exists():
+        return 0
+    cutoff = time.time() - max_age_days * 86400.0
+    pruned = 0
+    for p in tdir.glob("*.json"):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_mtime >= cutoff:
+            continue
+        head = p.name.split(".", 1)[0]
+        if head.isdigit():
+            eid = int(head)
+            if eid in protected_ids:
+                continue
+            ep = db.get_episode(eid)
+            if ep is not None and ep.status in {"ready", "manual", "working"}:
+                continue
+        try:
+            p.unlink()
+            pruned += 1
+        except OSError:
+            pass
+    if pruned:
+        logger.info("pruned %d transcript cache file(s) older than %dd", pruned, max_age_days)
+    return pruned
+
+
+def run_janitor(*, exclude_ids: set[int] | None = None, transcript_max_age_days: int = 30) -> dict:
     """Enforce per-show, age, and global-cap rules. Returns a summary."""
     g = db.get_global_settings()
     try:
@@ -91,16 +154,33 @@ def run_janitor() -> dict:
     except ValueError:
         cap_bytes = 3.0 * 1024**3
 
+    active_ids: set[int] = set(exclude_ids or ())
+    protected_ids: set[int] = set(exclude_ids or ())
+    try:
+        from . import process
+
+        active_ids |= process.active_episode_ids()
+        protected_ids |= process.protected_episode_ids()
+    except Exception:
+        pass
+
+    def _is_protected(ep: db.Episode, *, cap_only: bool = False) -> bool:
+        if ep.status == "working":
+            return True
+        return ep.id in (active_ids if cap_only else protected_ids)
+
     now = datetime.now(timezone.utc)
     evicted = 0
 
     for feed in db.list_feeds():
-        settings = db.get_feed_settings(feed)
+        fsettings = db.get_feed_settings(feed)
         # "chapters" mode was removed; keep counts for safety on all shows.
-        keep = max(1, int(settings.get("keep_last", default_keep) or default_keep))
+        keep = max(1, int(fsettings.get("keep_last", default_keep) or default_keep))
         eps = db.list_episodes(feed.id)
-        # Newest first (id DESC). Anything past `keep` with files on disk goes.
+        # Newest first (pub_ts DESC). Anything past `keep` with files on disk goes.
         for ep in eps[keep:]:
+            if _is_protected(ep):
+                continue
             if db.served_audio_path(ep):
                 if _drop_files(ep, reason=f"keep-last-{keep}"):
                     evicted += 1
@@ -108,6 +188,8 @@ def run_janitor() -> dict:
         if max_age_days > 0:
             cutoff = now - timedelta(days=max_age_days)
             for ep in eps[:keep]:
+                if _is_protected(ep):
+                    continue
                 served = _parse_dt(ep.last_served_at) or _parse_dt(ep.updated_at)
                 if served and served < cutoff and db.served_audio_path(ep):
                     if _drop_files(ep, reason=f"older-than-{max_age_days}d"):
@@ -119,6 +201,8 @@ def run_janitor() -> dict:
         candidates: list[tuple[str, db.Episode]] = []
         for feed in db.list_feeds():
             for ep in db.list_episodes(feed.id):
+                if _is_protected(ep, cap_only=True):
+                    continue
                 if db.served_audio_path(ep):
                     key = ep.last_served_at or ep.updated_at or ""
                     candidates.append((key, ep))
@@ -129,6 +213,7 @@ def run_janitor() -> dict:
             if _drop_files(ep, reason="over-cache-cap"):
                 evicted += 1
 
+    _prune_old_transcripts(protected_ids, max_age_days=transcript_max_age_days)
     stats = db.storage_stats()
     return {"evicted": evicted, "bytes": stats["bytes"], "limit_bytes": stats["limit_bytes"]}
 

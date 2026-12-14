@@ -285,3 +285,73 @@ def test_cut_and_normalize_multi_span_with_attached_pic_no_truncation(tmp_path: 
     )
     out_dur = probe_duration(dest)
     assert 43.0 <= out_dur <= 46.0
+
+
+def test_invert_ranges_clamps_beyond_duration():
+    from podaddeduct.intervals import invert_ranges
+
+    content = invert_ranges([Interval(-5.0, 10.0), Interval(80.0, 140.0)], 100.0)
+    assert [(c.start, c.end) for c in content] == [(10.0, 80.0)]
+
+    assert invert_ranges([Interval(0.0, 150.0)], 100.0) == []
+
+
+def test_cut_and_normalize_m4a_aac_and_skips_broken_attached_pic(tmp_path, monkeypatch):
+    from podaddeduct import cut as cut_mod
+
+    ffmpeg = find_ffmpeg()
+    ffprobe = find_ffprobe()
+    assert ffmpeg and ffprobe
+
+    src = tmp_path / "sample.mp3"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=12",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            str(src),
+        ],
+        check=True,
+        capture_output=True,
+    )
+
+    dest = tmp_path / "out.clean.m4a"
+    cut_and_normalize(
+        src,
+        [Interval(4.0, 7.0)],
+        dest,
+        crossfade_ms=150.0,
+        loudnorm=True,
+        loudnorm_mode="single-pass",
+        target_i=-16.0,
+        bitrate="64k",
+    )
+    assert dest.exists()
+    out_dur = probe_duration(dest)
+    assert 8.5 <= out_dur <= 9.2
+    info = json.loads(
+        subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-of", "json", str(dest)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    assert any(s.get("codec_name") == "aac" for s in info.get("streams", []))
+
+    # Missing dimensions on a cover stream must report False for _has_valid_attached_pic.
+    fake_proc = subprocess.CompletedProcess(
+        args=["ffprobe"],
+        returncode=0,
+        stdout=json.dumps({"streams": [{"codec_name": "png", "width": 0, "height": 0}]}),
+        stderr="",
+    )
+    monkeypatch.setattr(cut_mod.subprocess, "run", lambda *a, **kw: fake_proc)
+    assert cut_mod._has_valid_attached_pic(src) is False

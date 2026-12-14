@@ -249,3 +249,61 @@ def test_show_page_paginates(tmp_path, monkeypatch):
         r2 = client.get("/shows/big?page=2")
         assert r2.status_code == 200
         assert r2.text.count("<tr data-ep-id=") == 5
+
+
+def test_saving_model_does_not_disable_delete_original(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    from podaddeduct.app import app
+
+    db.set_global_settings({"delete_original_after_cut": "true"})
+    with TestClient(app) as client:
+        # Saving Ad Detection form (no delete_original_present marker) keeps delete_original_after_cut=True.
+        r1 = client.post(
+            "/settings/global",
+            data={"settings_form": "1", "gemini_model": "gemini-4-hydrogen"},
+            follow_redirects=False,
+        )
+        assert r1.status_code == 303
+        assert db.runtime_bool("delete_original_after_cut") is True
+
+        # Saving Processing form with delete_original_present=1 and checkbox unchecked turns it False.
+        r2 = client.post(
+            "/settings/global",
+            data={"settings_form": "1", "delete_original_present": "1"},
+            follow_redirects=False,
+        )
+        assert r2.status_code == 303
+        assert db.runtime_bool("delete_original_after_cut") is False
+
+
+def test_global_save_accepts_audio_format_bitrate_escalation_and_back_catalog(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    from podaddeduct.app import app
+
+    with TestClient(app) as client:
+        r = client.post(
+            "/settings/global",
+            data={
+                "settings_form": "1",
+                "audio_format": "m4a",
+                "audio_bitrate": "64k",
+                "gemini_escalation_model": "gemini-4-hydrogen",
+                "include_back_catalog_present": "1",
+                "include_back_catalog": "1",
+            },
+            follow_redirects=False,
+        )
+        assert r.status_code == 303
+        assert "err=" not in (r.headers.get("location") or "")
+        assert db.runtime_str("audio_format") == "m4a"
+        assert db.runtime_str("audio_bitrate") == "64k"
+        assert db.runtime_str("gemini_escalation_model") == "gemini-4-hydrogen"
+        assert db.runtime_bool("include_back_catalog") is True
+
+        bad = client.post(
+            "/settings/global",
+            data={"settings_form": "1", "audio_format": "wav", "audio_bitrate": "320k"},
+            follow_redirects=False,
+        )
+        assert bad.status_code == 303
+        assert "err=" in (bad.headers.get("location") or "")

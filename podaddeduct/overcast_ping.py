@@ -11,6 +11,7 @@ the one show that changed is matched.
 from __future__ import annotations
 
 import logging
+import time
 from urllib.parse import urlparse
 
 import httpx
@@ -20,6 +21,12 @@ from . import db
 logger = logging.getLogger("podaddeduct.overcast")
 
 OVERCAST_PING_URL = "https://overcast.fm/ping"
+_last_ping: dict[str, float] = {}
+
+
+def reset_ping_debounce() -> None:
+    """Clear per-feed ping debounce timestamps (used by tests)."""
+    _last_ping.clear()
 
 
 def _http_post(url: str, *, data: dict[str, str], timeout: float):
@@ -56,7 +63,12 @@ def invalidate_feed_cache(slug: str) -> None:
         _feed_cache.pop(key, None)
 
 
-def ping_overcast_for_episode(episode_id: int, *, timeout: float = 10.0) -> bool:
+def ping_overcast_for_episode(
+    episode_id: int,
+    *,
+    timeout: float = 10.0,
+    min_interval_s: float = 120.0,
+) -> bool:
     """Ask Overcast to re-crawl the feed containing this episode. Never raises."""
     try:
         ep = db.get_episode(episode_id)
@@ -64,12 +76,18 @@ def ping_overcast_for_episode(episode_id: int, *, timeout: float = 10.0) -> bool
         if not feed:
             return False
         invalidate_feed_cache(feed.slug)
+        now = time.monotonic()
+        last = _last_ping.get(feed.slug)
+        if min_interval_s > 0 and last is not None and (now - last) < min_interval_s:
+            logger.debug("episode %s overcast ping debounced for %s", episode_id, feed.slug)
+            return False
         params = build_ping_params(overcast_public_base(), feed.slug)
         if not params:
             logger.info("episode %s overcast ping skipped: no public https base", episode_id)
             return False
         resp = _http_post(OVERCAST_PING_URL, data=params, timeout=timeout)
         if 200 <= resp.status_code < 300:
+            _last_ping[feed.slug] = now
             logger.info("episode %s overcast ping ok (HTTP %s) for %s", episode_id, resp.status_code, feed.slug)
             return True
         logger.warning("episode %s overcast ping HTTP %s for %s", episode_id, resp.status_code, feed.slug)

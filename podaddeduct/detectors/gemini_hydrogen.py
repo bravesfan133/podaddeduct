@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
 import time
+from datetime import date
 from pathlib import Path
 from typing import Any, Literal
 
@@ -40,21 +42,26 @@ GEMINI_MODEL_PRICING: dict[str, tuple[float, float, float]] = {
     "gemini-3.6-flash": (0.75, 0.075, 3.75),
     "gemini-3.5-flash": (1.50, 0.150, 9.00),
     "gemini-4-hydrogen": (1.50, 0.075, 7.50),
+    "gemini-4-neon": (3.00, 0.150, 15.00),
+    "gemini-4-argon": (4.00, 0.200, 20.00),
+    "gemini-4-carbon": (4.00, 0.200, 20.00),
 }
 
 _BARE_SYSTEM_PROMPT = """You are a precise podcast advertisement boundary detector.
 
 The transcript uses `<id>: <text>` lines with `[gap X.Xs]` markers for pauses >= 1.5s.
-Return the EXACT inclusive `start_segment_id` and `end_segment_id` for each commercial ad read:
-- Dynamic pre-roll, mid-roll, and post-roll commercials (including adjacent legal/gambling/pharma disclaimers).
-- Host-read sponsor pitches (product pitch + promo code, URL, or CTA) and direct ad-break tee-up/return lines.
-- Structured commercial house promos.
+Return the EXACT inclusive `start_segment_id` and `end_segment_id` for each individual commercial ad read:
+- Emit ONE item per individual sponsor/commercial (adjacent back-to-back sponsors in the same break are merged automatically).
+- Dynamic pre-roll, mid-roll, and post-roll commercials (including standalone gambling/pharma/legal disclaimers like "Must be 21+ ... 1-800-GAMBLER" even after a pause or sign-off).
+- Host-read sponsor pitches (brand pitch + promo code, URL, or CTA), including short 8–15s sponsor bumpers with a pitch + URL/CTA.
+- Direct ad-break tee-up/return lines and structured commercial house promos.
+- Judge by commercial pitch + URL/code/offer/CTA even when speech-to-text misspells a sponsor name (e.g. "call she" = Kalshi, "Fandle" = FanDuel, "Viore" = Vuori).
 
 CRITICAL RULES:
 - Split sponsored/branded editorial segments! If a host says "This segment/clip is brought to you by Brand X [pitch/CTA]", then talks about sports/news/podcast topics (e.g. games, players, stories) without pitching the product, and then ends with "Brought to you by Brand X [pitch/CTA]", output TWO separate ad spans for ONLY the sponsor intro pitch (stopping right after the CTA like "download the app today") and the sponsor outro pitch — NEVER include the opening line or body of the sports/news/topic commentary in between.
 - NEVER merge two separate ad breaks across show discussion, sports/news commentary, or host goodbyes.
 - Do NOT cut organic brand mentions, normal conversation, banter, or show sign-offs.
-- Return JSON conforming strictly to the schema using integer segment IDs."""
+- Keep `reason` very short (<= 6 words). Return JSON conforming strictly to the schema using integer segment IDs."""
 
 _SYSTEM_PROMPT = """You are an expert podcast advertisement boundary detector.
 
@@ -124,12 +131,35 @@ def _strip_fences(text: str) -> str:
     return m.group(1).strip() if m else t
 
 
+def _supports_temperature(model: str) -> bool:
+    """Gemini 3.8+ and Gemini 4 models reject or deprecate legacy `temperature`."""
+    m = (model or "").removeprefix("models/").strip().lower()
+    return not (m.startswith("gemini-4-") or m in {"gemini-3.8-flash", "gemini-3.7-flash"})
+
+
 def _effective_thinking_level(model: str, thinking_level: str) -> str:
     m = (model or "").removeprefix("models/").strip().lower()
     tl = (thinking_level or "LOW").strip().upper()
-    if tl == "MINIMAL" and (m.startswith("gemini-4-") or m == "gemini-3.8-flash"):
+    if tl == "MINIMAL" and (m.startswith("gemini-4-") or m in {"gemini-3.8-flash", "gemini-3.7-flash"}):
         return "LOW"
+    if tl == "XHIGH" and m != "gemini-4-hydrogen":
+        return "HIGH"
     return tl
+
+
+def _pricing_for_model(model: str) -> tuple[float, float, float]:
+    clean_model = (model or HYDROGEN_MODEL_DEFAULT).removeprefix("models/").strip().lower()
+    if clean_model in {"gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash"} and date.today() >= date(2027, 1, 1):
+        return (1.50, 0.150, 7.50)
+    return GEMINI_MODEL_PRICING.get(
+        clean_model,
+        (HYDROGEN_INPUT_COST_PER_M, HYDROGEN_CACHED_INPUT_COST_PER_M, HYDROGEN_OUTPUT_COST_PER_M),
+    )
+
+
+def _is_unavailable_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("503", "unavailable", "high demand", "overloaded"))
 
 
 def _usage_from_response(
@@ -148,11 +178,7 @@ def _usage_from_response(
     out_tokens = cand_tokens + thought_tokens
     uncached_in = max(0, prompt_tokens - cached_tokens)
 
-    clean_model = (model or HYDROGEN_MODEL_DEFAULT).removeprefix("models/").strip().lower()
-    in_rate, cached_rate, out_rate = GEMINI_MODEL_PRICING.get(
-        clean_model,
-        (HYDROGEN_INPUT_COST_PER_M, HYDROGEN_CACHED_INPUT_COST_PER_M, HYDROGEN_OUTPUT_COST_PER_M),
-    )
+    in_rate, cached_rate, out_rate = _pricing_for_model(model)
     tier_mult = 0.5 if (service_tier or "").strip().lower() in {"flex", "batch"} else 1.0
     cost = (
         (
@@ -250,8 +276,9 @@ class GeminiHydrogenDetector(Detector):
         backend_label: str | None = None,
         lightweight_cues: bool = False,
         min_confidence: float = 0.60,
-        min_span_seconds: float = 10.0,
-        max_span_seconds: float = 600.0,
+        min_span_seconds: float = 8.0,
+        max_item_seconds: float = 240.0,
+        max_span_seconds: float = 360.0,
         silence_snap_window: float = 2.0,
         max_retries: int = 4,
     ) -> None:
@@ -264,6 +291,7 @@ class GeminiHydrogenDetector(Detector):
             logger.info("Coerced unsupported thinking_level %s -> %s for %s", thinking_level, eff_tl, model)
         self.thinking_level = eff_tl
         self.service_tier = (service_tier or "standard").strip().lower()
+        self._last_service_tier = self.service_tier
         fmt = (prompt_format or "cues").strip().lower()
         if fmt not in {"bare", "cues"}:
             raise ValueError(f"Unknown prompt_format '{prompt_format}'. Choose 'bare' or 'cues'.")
@@ -273,6 +301,7 @@ class GeminiHydrogenDetector(Detector):
         self.lightweight_cues = bool(lightweight_cues)
         self.min_confidence = min_confidence
         self.min_span_seconds = min_span_seconds
+        self.max_item_seconds = max_item_seconds
         self.max_span_seconds = max_span_seconds
         self.silence_snap_window = silence_snap_window
         self.max_retries = max(1, int(max_retries))
@@ -297,45 +326,73 @@ class GeminiHydrogenDetector(Detector):
     ) -> tuple[BaseModel, Any]:
         from google.genai import types
 
-        cfg_kwargs: dict[str, Any] = {
-            "system_instruction": system_instruction,
-            "temperature": 0.1,
-            "response_mime_type": "application/json",
-            "response_schema": schema,
-            "thinking_config": types.ThinkingConfig(thinking_level=self.thinking_level),
-        }
-        if self.service_tier and self.service_tier != "standard":
-            cfg_kwargs["service_tier"] = self.service_tier
-        cfg = types.GenerateContentConfig(**cfg_kwargs)
+        def _make_cfg(tier: str):
+            cfg_kwargs: dict[str, Any] = {
+                "system_instruction": system_instruction,
+                "response_mime_type": "application/json",
+                "response_schema": schema,
+                "thinking_config": types.ThinkingConfig(thinking_level=self.thinking_level),
+            }
+            if _supports_temperature(self.model):
+                cfg_kwargs["temperature"] = 0.1
+            if tier and tier != "standard":
+                cfg_kwargs["service_tier"] = tier
+            return types.GenerateContentConfig(**cfg_kwargs)
+
+        tiers = [self.service_tier]
+        if self.service_tier == "flex":
+            tiers.append("standard")
+
         last_exc: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                resp = client.models.generate_content(
-                    model=self.model,
-                    contents=user_content,
-                    config=cfg,
-                )
-                parsed = getattr(resp, "parsed", None)
-                if parsed is not None:
-                    if isinstance(parsed, schema):
-                        return parsed, resp
-                    return schema.model_validate(parsed), resp
-                raw_text = _strip_fences(getattr(resp, "text", "") or "")
-                if not raw_text:
-                    raise RuntimeError("Gemini 4 Hydrogen returned empty response")
-                return schema.model_validate_json(raw_text), resp
-            except Exception as exc:
-                last_exc = exc
-                if _is_fatal_api_error(exc) or attempt >= self.max_retries:
-                    raise
-                wait = min(30.0, float(2 ** attempt))
-                logger.warning(
-                    "Gemini Hydrogen attempt %d failed (%s); retrying in %.0fs",
-                    attempt,
-                    exc,
-                    wait,
-                )
-                time.sleep(wait)
+        for tier_idx, active_tier in enumerate(tiers):
+            self._last_service_tier = active_tier
+            cfg = _make_cfg(active_tier)
+            tries_for_tier = (
+                min(self.max_retries, 2)
+                if (self.service_tier == "flex" and active_tier == "flex")
+                else self.max_retries
+            )
+            for attempt in range(1, tries_for_tier + 1):
+                try:
+                    resp = client.models.generate_content(
+                        model=self.model,
+                        contents=user_content,
+                        config=cfg,
+                    )
+                    parsed = getattr(resp, "parsed", None)
+                    if parsed is not None:
+                        if isinstance(parsed, schema):
+                            return parsed, resp
+                        return schema.model_validate(parsed), resp
+                    raw_text = _strip_fences(getattr(resp, "text", "") or "")
+                    if not raw_text:
+                        raise RuntimeError(f"{self.model} returned empty response")
+                    return schema.model_validate_json(raw_text), resp
+                except Exception as exc:
+                    last_exc = exc
+                    if _is_fatal_api_error(exc):
+                        raise
+                    if attempt < tries_for_tier:
+                        base_wait = (3.0, 8.0, 18.0)[min(attempt - 1, 2)]
+                        wait = min(30.0, base_wait + random.uniform(0.0, 1.5))
+                        logger.warning(
+                            "Gemini %s (%s) attempt %d failed (%s); retrying in %.1fs",
+                            self.model,
+                            active_tier,
+                            attempt,
+                            exc,
+                            wait,
+                        )
+                        time.sleep(wait)
+                    elif tier_idx + 1 < len(tiers) and _is_unavailable_error(exc):
+                        logger.warning(
+                            "Gemini %s flex tier unavailable (503); falling back to %s tier",
+                            self.model,
+                            tiers[tier_idx + 1],
+                        )
+                        break
+                    else:
+                        raise
         assert last_exc is not None
         raise last_exc
 
@@ -398,6 +455,7 @@ class GeminiHydrogenDetector(Detector):
             sys_prompt = _SYSTEM_PROMPT
             user_prompt = f"ANNOTATED PODCAST TRANSCRIPT:\n\n{body}"
 
+        self._last_service_tier = self.service_tier
         parsed, resp = self._generate_structured(
             client,
             system_instruction=sys_prompt,
@@ -406,15 +464,17 @@ class GeminiHydrogenDetector(Detector):
         )
         inference_s = time.monotonic() - t_inf
         assert isinstance(parsed, HydrogenAdResponse)
+        used_tier = getattr(self, "_last_service_tier", self.service_tier)
 
         in_tok, out_tok, cached_tok, est_cost = _usage_from_response(
             resp,
             model=self.model,
-            service_tier=self.service_tier,
+            service_tier=used_tier,
         )
 
         raw_spans: list[AdSpan] = []
         candidates: list[AdSpan] = []
+        dropped_oversized: list[AdSpan] = []
         for item in parsed.ads:
             span = _segments_to_span(
                 transcript,
@@ -427,13 +487,15 @@ class GeminiHydrogenDetector(Detector):
             )
             if span is None:
                 continue
-            if span.duration > self.max_span_seconds:
+            if span.duration > self.max_item_seconds:
                 logger.warning(
-                    "Dropping oversized LLM span %.1f-%.1f (%.0fs)",
+                    "Dropping oversized LLM item %.1f-%.1f (%.0fs > %.0fs)",
                     span.start,
                     span.end,
                     span.duration,
+                    self.max_item_seconds,
                 )
+                dropped_oversized.append(span)
                 continue
             if span.confidence < self.min_confidence:
                 span.borderline = True
@@ -441,21 +503,35 @@ class GeminiHydrogenDetector(Detector):
                 continue
             raw_spans.append(span)
 
-        # Merge adjacent spans (e.g. a 6s host segue immediately before a 60s ad) BEFORE min_span filtering.
+        # Merge adjacent spans (e.g. back-to-back sponsors in one commercial pod) BEFORE min_span filtering.
         merged_all = _merge_ad_spans(raw_spans, gap_seconds=5.0)
         merged: list[AdSpan] = []
         for sp in merged_all:
+            if sp.duration > self.max_span_seconds:
+                logger.warning(
+                    "Dropping oversized merged LLM span %.1f-%.1f (%.0fs > %.0fs)",
+                    sp.start,
+                    sp.end,
+                    sp.duration,
+                    self.max_span_seconds,
+                )
+                dropped_oversized.append(sp)
+                continue
             if sp.duration < self.min_span_seconds:
                 sp.borderline = True
                 candidates.append(sp)
             else:
                 merged.append(sp)
+        first_seg_id = transcript.segments[0].id if transcript.segments else None
+        last_seg_id = transcript.segments[-1].id if transcript.segments else None
         snapped = snap_spans_to_silence(
             merged,
             transcript.silence_gaps,
             path,
             transcript.duration,
             window=self.silence_snap_window,
+            first_seg_id=first_seg_id,
+            last_seg_id=last_seg_id,
         )
 
         report = DetectionReport(
@@ -473,8 +549,9 @@ class GeminiHydrogenDetector(Detector):
             candidates=candidates,
             metadata={
                 "thinking_level": self.thinking_level,
-                "service_tier": self.service_tier,
+                "service_tier": used_tier,
                 "prompt_format": self.prompt_format,
+                "dropped_oversized": [s.to_dict() for s in dropped_oversized],
             },
         )
         ctx.shared_reports[self.name] = report
@@ -575,6 +652,7 @@ class GeminiHydrogenDetector(Detector):
             "Review ONLY the following borderline candidate windows and return one verdict "
             "per candidate_id:\n\n" + "\n\n".join(blocks)
         )
+        self._last_service_tier = self.service_tier
         parsed, resp = self._generate_structured(
             client,
             system_instruction=_TIE_BREAKER_SYSTEM_PROMPT,
@@ -583,10 +661,11 @@ class GeminiHydrogenDetector(Detector):
         )
         assert isinstance(parsed, AdjudicationResponse)
         tb_inf_s = time.monotonic() - t0
+        used_tier = getattr(self, "_last_service_tier", self.service_tier)
         tb_in, tb_out, tb_cached, tb_cost = _usage_from_response(
             resp,
             model=self.model,
-            service_tier=self.service_tier,
+            service_tier=used_tier,
         )
 
         verdict_map = {v.candidate_id: v for v in parsed.verdicts}
@@ -725,3 +804,303 @@ class GeminiHybridDetector(Detector):
         )
         ctx.shared_reports[self.name] = report
         return report
+
+
+_SELF_PROMO_HOSTS = {
+    "youtube.com",
+    "youtu.be",
+    "rumble.com",
+    "twitter.com",
+    "x.com",
+    "instagram.com",
+    "facebook.com",
+    "tiktok.com",
+    "patreon.com",
+    "substack.com",
+    "bongino.com",
+    "twitch.tv",
+    "spotify.com",
+    "podcasts.apple.com",
+    "feedlink.io",
+}
+
+_STRONG_AD_CUE_RE = re.compile(
+    r"(?i)("
+    r"\b(?:promo|offer|discount)\s+code\b|"
+    r"\b(?:use|enter)\s+(?:the\s+)?(?:promo\s+|offer\s+|discount\s+)?code\s+[a-z0-9]{2,}|"
+    r"\b(?:sponsored\s+by|paid\s+partnership|for\s+this\s+sponsorship|today'?s\s+sponsor|thanks\s+to\s+our\s+sponsor|word\s+from\s+our\s+sponsor)\b|"
+    r"\bsupport\s+for\s+(?:the\s+|this\s+)?(?:show|podcast|episode|[a-z]+)\s+comes\s+from\b|"
+    r"\b(?:1-?800[- ]?gambl\w*|gambling\s+problem|gambling\s+helpline|must\s+be\s+21\s*(?:\+|plus)|21\s*\+\s*(?:in|only))\b"
+    r")"
+)
+
+_BROUGHT_TO_YOU_RE = re.compile(
+    r"(?i)\b(?:brought\s+to\s+you|presented)\s+by\b(?!(?:\s+the)?\s+[\w\s]{0,30}\bpodcast\s+network\b)"
+)
+
+_SLASH_URL_RE = re.compile(
+    r"(?i)\b([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|io|ai|co|org|net))\s*(?:slash|/)\s*([a-z0-9_-]{2,})\b"
+)
+
+_COMMERCIAL_URL_CTA_RE = re.compile(
+    r"(?i)\b(?:visit|go\s+to|head\s+to|download)\s+([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|io|ai|co))\b.*\b(?:code|discount|offer|% off|percent\s+off|free\s+trial|off\s+your|save\s+\$)\b"
+)
+
+_ESCALATION_SYSTEM_PROMPT = """You are reviewing flagged excerpts of a podcast transcript that a faster first-pass ad detector may have missed or truncated.
+
+Each excerpt uses `<id>: <text>` lines with `[gap X.Xs]` markers.
+Return the EXACT inclusive `start_segment_id` and `end_segment_id` (using ONLY segment IDs present in the excerpts) for every genuine commercial advertisement, host-read sponsor pitch, standalone gambling/pharma/legal disclaimer (e.g. "Must be 21+ ... 1-800-GAMBLER"), or short sponsor bumper with a pitch + URL/code/CTA.
+
+CRITICAL RULES:
+- Emit ONE item per individual sponsor/commercial (adjacent sponsors merge automatically).
+- Judge by commercial pitch + CTA/URL/code/disclaimer even if speech-to-text misspelled a brand name (e.g. "call she" = Kalshi, "Fandle" = FanDuel, "Viore" = Vuori).
+- Do NOT mark organic brand/company mentions, sports/news commentary, or social media follow plugs (YouTube/Rumble/X/Instagram).
+- If none of the excerpts contain an advertisement, return {"ads": []}. Keep `reason` <= 6 words."""
+
+
+def _segment_has_uncut_ad_cue(text: str) -> bool:
+    if not text:
+        return False
+    if _STRONG_AD_CUE_RE.search(text) or _BROUGHT_TO_YOU_RE.search(text):
+        return True
+    for m in _SLASH_URL_RE.finditer(text):
+        host = m.group(1).lower()
+        if not any(host == sp or host.endswith("." + sp) for sp in _SELF_PROMO_HOSTS):
+            return True
+    for m in _COMMERCIAL_URL_CTA_RE.finditer(text):
+        host = m.group(1).lower()
+        if not any(host == sp or host.endswith("." + sp) for sp in _SELF_PROMO_HOSTS):
+            return True
+    return False
+
+
+def _is_segment_covered(seg: Segment, spans: list[AdSpan]) -> bool:
+    mid = 0.5 * (seg.start + seg.end)
+    for sp in spans:
+        if sp.start <= mid <= sp.end:
+            return True
+        ov = min(seg.end, sp.end) - max(seg.start, sp.start)
+        if ov > 0 and ov >= 0.4 * max(0.1, seg.duration):
+            return True
+    return False
+
+
+def find_suspicious_uncut_windows(
+    transcript: Transcript,
+    covered_spans: list[AdSpan],
+    dropped_oversized: list[AdSpan | dict[str, Any]] | tuple[AdSpan | dict[str, Any], ...] = (),
+    *,
+    context_segments: int = 15,
+    max_windows: int = 4,
+    max_total_segments: int = 140,
+) -> list[tuple[int, int]]:
+    """Find compact uncut segment windows containing leftover ad CTAs or dropped oversized spans."""
+    segs = transcript.segments
+    n = len(segs)
+    if n == 0:
+        return []
+
+    raw_windows: list[tuple[int, int]] = []
+    for idx, seg in enumerate(segs):
+        if _is_segment_covered(seg, covered_spans):
+            continue
+        if _segment_has_uncut_ad_cue(seg.text):
+            raw_windows.append((max(0, idx - context_segments), min(n, idx + context_segments + 1)))
+
+    for item in dropped_oversized:
+        s_val = float(item["start"] if isinstance(item, dict) else item.start)
+        e_val = float(item["end"] if isinstance(item, dict) else item.end)
+        idxs = [i for i, seg in enumerate(segs) if seg.end > s_val and seg.start < e_val]
+        if idxs:
+            raw_windows.append((max(0, idxs[0] - 5), min(n, idxs[-1] + 6)))
+
+    if not raw_windows:
+        return []
+
+    raw_windows.sort()
+    merged: list[tuple[int, int]] = [raw_windows[0]]
+    for lo, hi in raw_windows[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + 5:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+
+    selected: list[tuple[int, int]] = []
+    total_segs = 0
+    for lo, hi in merged:
+        if len(selected) >= max_windows:
+            break
+        win_len = hi - lo
+        if total_segs + win_len > max_total_segments:
+            if not selected:
+                center = (lo + hi) // 2
+                half = max_total_segments // 2
+                c_lo = max(0, center - half)
+                c_hi = min(n, c_lo + max_total_segments)
+                selected.append((c_lo, c_hi))
+                break
+            remaining = max_total_segments - total_segs
+            if remaining >= 12:
+                selected.append((lo, lo + remaining))
+            break
+        selected.append((lo, hi))
+        total_segs += win_len
+
+    return selected
+
+
+def escalate_suspicious_windows(
+    audio_path: Path | str,
+    transcript: Transcript,
+    base_report: DetectionReport,
+    *,
+    api_key: str | None = None,
+    escalation_model: str = HYDROGEN_MODEL_DEFAULT,
+    service_tier: str = "flex",
+    min_confidence: float = 0.70,
+    min_span_seconds: float = 8.0,
+    max_item_seconds: float = 240.0,
+    max_span_seconds: float = 360.0,
+    silence_snap_window: float = 2.0,
+    detector_factory: Any = None,
+) -> DetectionReport:
+    """Escalate ONLY flagged uncut windows / dropped oversized spans to a stronger model."""
+    raw_dropped = list((base_report.metadata or {}).get("dropped_oversized") or [])
+    windows = find_suspicious_uncut_windows(
+        transcript,
+        base_report.spans,
+        dropped_oversized=raw_dropped,
+    )
+    if not windows:
+        return base_report
+
+    blocks: list[str] = []
+    allowed_seg_ids: set[int] = set()
+    for w_idx, (lo, hi) in enumerate(windows):
+        excerpt = format_bare_transcript(transcript, seg_slice=(lo, hi))
+        if not excerpt.strip():
+            continue
+        blocks.append(f"### WINDOW W{w_idx}\n{excerpt}")
+        for seg in transcript.segments[lo:hi]:
+            allowed_seg_ids.add(seg.id)
+
+    if not blocks:
+        return base_report
+
+    prompt = "FLAGGED TRANSCRIPT EXCERPTS:\n\n" + "\n\n".join(blocks)
+    esc_det = (
+        detector_factory(
+            api_key=api_key,
+            model=escalation_model,
+            thinking_level="LOW",
+            service_tier=service_tier,
+            prompt_format="bare",
+            lightweight_cues=True,
+            min_confidence=min_confidence,
+            min_span_seconds=min_span_seconds,
+            max_item_seconds=max_item_seconds,
+            max_span_seconds=max_span_seconds,
+            silence_snap_window=silence_snap_window,
+        )
+        if detector_factory is not None
+        else GeminiHydrogenDetector(
+            api_key=api_key,
+            model=escalation_model,
+            thinking_level="LOW",
+            service_tier=service_tier,
+            prompt_format="bare",
+            lightweight_cues=True,
+            min_confidence=min_confidence,
+            min_span_seconds=min_span_seconds,
+            max_item_seconds=max_item_seconds,
+            max_span_seconds=max_span_seconds,
+            silence_snap_window=silence_snap_window,
+        )
+    )
+
+    t0 = time.monotonic()
+    try:
+        client = esc_det._build_client()
+        esc_det._last_service_tier = esc_det.service_tier
+        parsed, resp = esc_det._generate_structured(
+            client,
+            system_instruction=_ESCALATION_SYSTEM_PROMPT,
+            user_content=prompt,
+            schema=HydrogenAdResponse,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Targeted escalation (%s) failed (%s); keeping first-pass spans",
+            escalation_model,
+            exc,
+        )
+        return base_report
+
+    esc_s = time.monotonic() - t0
+    assert isinstance(parsed, HydrogenAdResponse)
+    used_esc_tier = getattr(esc_det, "_last_service_tier", esc_det.service_tier)
+    esc_in, esc_out, esc_cached, esc_cost = _usage_from_response(
+        resp,
+        model=escalation_model,
+        service_tier=used_esc_tier,
+    )
+
+    added_spans: list[AdSpan] = []
+    for item in parsed.ads:
+        lo_id, hi_id = min(item.start_segment_id, item.end_segment_id), max(item.start_segment_id, item.end_segment_id)
+        if not (lo_id in allowed_seg_ids and hi_id in allowed_seg_ids):
+            continue
+        sp = _segments_to_span(
+            transcript,
+            lo_id,
+            hi_id,
+            confidence=item.confidence,
+            ad_type=item.ad_type,
+            sponsor=item.sponsor,
+            reason=item.reason,
+            tie_broken_by=escalation_model,
+        )
+        if sp is None or sp.confidence < min_confidence or sp.duration > max_item_seconds:
+            continue
+        added_spans.append(sp)
+
+    merged_raw = _merge_ad_spans(list(base_report.spans) + added_spans, gap_seconds=5.0)
+    kept: list[AdSpan] = [
+        sp for sp in merged_raw if min_span_seconds <= sp.duration <= max_span_seconds
+    ]
+    first_seg_id = transcript.segments[0].id if transcript.segments else None
+    last_seg_id = transcript.segments[-1].id if transcript.segments else None
+    snapped = snap_spans_to_silence(
+        kept,
+        transcript.silence_gaps,
+        audio_path,
+        transcript.duration,
+        window=silence_snap_window,
+        first_seg_id=first_seg_id,
+        last_seg_id=last_seg_id,
+    )
+
+    meta = dict(base_report.metadata or {})
+    meta["escalation_model"] = escalation_model
+    meta["escalation_windows"] = len(windows)
+    meta["escalation_added"] = len(added_spans)
+    meta["escalation_cost_usd"] = round(esc_cost, 6)
+    meta["escalation_service_tier"] = used_esc_tier
+
+    return DetectionReport(
+        backend=f"{base_report.backend}+{escalation_model}" if added_spans else base_report.backend,
+        spans=snapped,
+        runtime_seconds=base_report.runtime_seconds + esc_s,
+        transcribe_seconds=base_report.transcribe_seconds,
+        cues_seconds=base_report.cues_seconds,
+        inference_seconds=base_report.inference_seconds + esc_s,
+        input_tokens=base_report.input_tokens + esc_in,
+        output_tokens=base_report.output_tokens + esc_out,
+        cached_tokens=base_report.cached_tokens + esc_cached,
+        estimated_cost_usd=base_report.estimated_cost_usd + esc_cost,
+        model=base_report.model,
+        raw_segment_scores=dict(base_report.raw_segment_scores),
+        candidates=list(base_report.candidates),
+        metadata=meta,
+    )

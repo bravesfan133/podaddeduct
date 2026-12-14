@@ -29,7 +29,7 @@ class Settings(BaseSettings):
     public_base_url: str = ""
     process_recent: int = 2
     feed_item_limit: int = 300
-    min_ad_seconds: float = 10.0
+    min_ad_seconds: float = 8.0
     data_dir: Path = Path("./data")
     host: str = "0.0.0.0"
     port: int = 8080
@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     poll_minutes: int = 30
     # When a new episode appears, prepare the latest 1 automatically.
     auto_prepare_latest: bool = True
+    # Include unprocessed/evicted back-catalog episodes in RSS XML (for Pocket Casts etc.).
+    include_back_catalog: bool = False
     # Optional shared password when exposed via tunnel (empty = no login locally).
     app_password: str = ""
 
@@ -60,8 +62,11 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_thinking_level: str = "MINIMAL"
     gemini_service_tier: str = "flex"
+    gemini_escalation_model: str = "gemini-4-hydrogen"
     silence_snap_window: float = 2.0
     crossfade_ms: float = 150.0
+    audio_format: str = "m4a"
+    audio_bitrate: str = "64k"
     loudnorm_enabled: bool = True
     loudnorm_mode: str = "single-pass"
     target_lufs: float = -16.0

@@ -194,3 +194,110 @@ def test_audio_serves_clean_with_size_tracking(tmp_path, monkeypatch):
     resp = client.get(f"/audio/{ep.id}")
     assert resp.status_code == 200
     assert db.get_episode(ep.id).size_bytes == 503
+
+
+def test_janitor_skips_working_and_excluded_and_ondemand_episodes(tmp_path, monkeypatch):
+    from podaddeduct import process as proc_mod
+    from podaddeduct.retain import run_janitor
+
+    _setup(tmp_path, monkeypatch)
+    db.set_global_settings({"max_cache_gb": "10", "delete_after_days": "365"})
+    feed = db.create_feed(slug="guard", upstream_url="https://example.com/guard.xml", title="Guard")
+    db.update_feed_settings(feed.id, {"keep_last": 1})
+
+    eps = []
+    for i in range(4):
+        ep = db.upsert_episode(
+            feed.id,
+            guid=f"g-{i}",
+            title=f"Ep {i}",
+            enclosure_url=f"https://example.com/g-{i}.mp3",
+            pub_date=f"Mon, 0{i + 1} Jan 2025 00:00:00 GMT",
+        )
+        p = tmp_path / "audio" / f"{ep.id}.clean.m4a"
+        p.write_bytes(b"a" * 512)
+        db.update_episode(ep.id, clean_audio_path=str(p), status="ready", size_bytes=512)
+        eps.append(ep)
+
+    # Newest is eps[3]; eps[0], eps[1], eps[2] are beyond keep_last=1.
+    # Mark eps[0] as working, eps[1] as exclude_ids, eps[2] as ondemand.
+    db.update_episode(eps[0].id, status="working")
+    proc_mod.mark_ondemand(eps[2].id)
+    try:
+        res = run_janitor(exclude_ids={eps[1].id})
+        assert res["evicted"] == 0
+        assert (tmp_path / "audio" / f"{eps[0].id}.clean.m4a").exists()
+        assert (tmp_path / "audio" / f"{eps[1].id}.clean.m4a").exists()
+        assert (tmp_path / "audio" / f"{eps[2].id}.clean.m4a").exists()
+        assert (tmp_path / "audio" / f"{eps[3].id}.clean.m4a").exists()
+    finally:
+        proc_mod.clear_ondemand()
+
+
+def test_dismiss_episode_removes_files_and_hides_status(tmp_path, monkeypatch):
+    from podaddeduct.retain import dismiss_episode
+
+    _setup(tmp_path, monkeypatch)
+    feed = db.create_feed(slug="dis", upstream_url="https://example.com/dis.xml", title="Dismiss")
+    ep = db.upsert_episode(
+        feed.id,
+        guid="d-1",
+        title="Skip Me",
+        enclosure_url="https://example.com/d1.mp3",
+        pub_date="Mon, 01 Jan 2025 00:00:00 GMT",
+    )
+    bin_p = tmp_path / "audio" / f"{ep.id}.bin"
+    marker_p = tmp_path / "audio" / f"{ep.id}.bin.complete"
+    clean_p = tmp_path / "audio" / f"{ep.id}.clean.m4a"
+    bin_p.write_bytes(b"raw")
+    marker_p.write_bytes(b"1")
+    clean_p.write_bytes(b"clean")
+    db.update_episode(ep.id, audio_path=str(bin_p), clean_audio_path=str(clean_p), status="ready", size_bytes=8)
+
+    updated = dismiss_episode(ep.id)
+    assert updated is not None
+    assert updated.status == "dismissed"
+    assert updated.clean_audio_path is None
+    assert updated.audio_path is None
+    assert updated.size_bytes == 0
+    assert not bin_p.exists()
+    assert not marker_p.exists()
+    assert not clean_p.exists()
+
+    # Re-syncing upstream RSS preserves dismissed status and excludes it from pending count.
+    db.upsert_episodes_batch(
+        feed.id,
+        [{"guid": "d-1", "title": "Skip Me", "enclosure_url": "https://example.com/d1-new.mp3", "pub_date": None}],
+    )
+    assert db.get_episode(ep.id).status == "dismissed"
+    assert db.count_episodes(feed.id, status_filter="pending") == 0
+
+
+def test_janitor_prunes_old_unready_transcripts_only(tmp_path, monkeypatch):
+    import os
+    import time
+    from podaddeduct.retain import run_janitor
+
+    _setup(tmp_path, monkeypatch)
+    tdir = tmp_path / "transcripts"
+    tdir.mkdir(exist_ok=True)
+    feed = db.create_feed(slug="tr", upstream_url="https://example.com/tr.xml", title="Tr")
+    ep_ready = db.upsert_episode(feed.id, guid="r1", title="Ready", enclosure_url="https://example.com/r1.mp3", pub_date=None)
+    db.update_episode(ep_ready.id, status="ready")
+    ep_pending = db.upsert_episode(feed.id, guid="p1", title="Pending", enclosure_url="https://example.com/p1.mp3", pub_date=None)
+    ep_recent = db.upsert_episode(feed.id, guid="p2", title="Recent", enclosure_url="https://example.com/p2.mp3", pub_date=None)
+
+    p_ready_old = tdir / f"{ep_ready.id}.parakeet.json"
+    p_pending_old = tdir / f"{ep_pending.id}.parakeet.json"
+    p_pending_new = tdir / f"{ep_recent.id}.parakeet.json"
+    for p in (p_ready_old, p_pending_old, p_pending_new):
+        p.write_text('{"segments":[]}', encoding="utf-8")
+
+    old_ts = time.time() - 40 * 86400
+    os.utime(p_ready_old, (old_ts, old_ts))
+    os.utime(p_pending_old, (old_ts, old_ts))
+
+    run_janitor(transcript_max_age_days=30)
+    assert p_ready_old.exists()
+    assert not p_pending_old.exists()
+    assert p_pending_new.exists()

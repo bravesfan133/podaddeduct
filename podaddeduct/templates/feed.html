@@ -73,6 +73,14 @@
         <div><label><input type="checkbox" name="auto_download" value="1" {% if feed_settings.auto_download %}checked{% endif %} /> Auto-process new episodes</label></div>
         <div><label><input type="checkbox" name="loudnorm" value="1" {% if feed_settings.get('loudnorm', True) %}checked{% endif %} /> Loudness normalization (<code>loudnorm</code>)</label></div>
         <div><label>Keep latest <span class="muted">(empty = global: {{ keep_last_global }})</span></label><input type="number" name="keep_last" min="1" max="50" value="{{ keep_last_raw or '' }}" placeholder="{{ keep_last_global }}" /></div>
+        <div>
+          <label>RSS episodes <span class="muted">(global: {{ 'Back catalog' if include_back_catalog_global else 'Ready only' }})</span></label>
+          <select name="include_back_catalog">
+            <option value="" {% if include_back_catalog_raw is none %}selected{% endif %}>Inherit global</option>
+            <option value="1" {% if include_back_catalog_raw is sameas true %}selected{% endif %}>Full back catalog (Pocket Casts)</option>
+            <option value="0" {% if include_back_catalog_raw is sameas false %}selected{% endif %}>Ready only (Overcast)</option>
+          </select>
+        </div>
       </div>
       <p><button type="submit">Save</button></p>
     </form>
@@ -102,11 +110,15 @@
           {% if r.ep.status == 'ready' or r.ep.status == 'manual' %}<span class="status-ready"><span class="pill ok">Ready</span><form method="post" action="/episodes/{{ r.ep.id }}/recheck" style="display:inline;margin:0"><button type="submit" class="ghost recheck-btn">Recheck</button></form></span>
           {% elif r.ep.status == 'working' %}<span class="pill warn">Cleaning…</span>
           {% elif r.ep.status == 'error' %}<span class="pill warn">Needs attention</span>
+          {% elif r.ep.status == 'dismissed' %}<span class="pill muted">Deleted</span>
           {% elif r.is_new %}<span class="pill">New</span>
           {% else %}<span class="pill muted">Unprocessed</span>{% endif %}
         </td>
         <td class="muted" data-saved-cell>{% if r.ads and r.ep.status in ('ready', 'manual') %}{{ r.ads }} ads · {{ '%d:%02d'|format(r.saved//60, r.saved%60) }}{% else %}—{% endif %}</td>
-        <td data-action-cell>{% if r.ep.status in ('pending', 'error') %}<form method="post" action="/episodes/{{ r.ep.id }}/recheck" style="display:inline"><button type="submit" class="ghost" style="margin:0;padding:0.35rem 0.7rem;font-size:0.85rem">Prepare</button></form>{% endif %}</td>
+        <td data-action-cell style="white-space:nowrap">
+          {% if r.ep.status in ('pending', 'error', 'dismissed') %}<form method="post" action="/episodes/{{ r.ep.id }}/recheck" style="display:inline"><button type="submit" class="ghost" style="margin:0;padding:0.35rem 0.7rem;font-size:0.85rem">Prepare</button></form>{% endif %}
+          {% if r.ep.status not in ('working', 'dismissed') %}<form method="post" action="/episodes/{{ r.ep.id }}/delete" style="display:inline;margin:0"><button type="submit" class="ghost recheck-btn" title="Delete local audio and hide from RSS">Delete</button></form>{% endif %}
+        </td>
       </tr>
     {% else %}
       <tr><td colspan="4" class="muted">No episodes on this page — press “Check for new episodes” or change the filter.</td></tr>
@@ -242,7 +254,7 @@ function updateTableRows(data) {
           : '—';
       }
       tr.setAttribute('data-ep-status', 'ready');
-      if (actionCell) actionCell.innerHTML = '';
+      if (actionCell) actionCell.innerHTML = `<form method="post" action="/episodes/${id}/delete" style="display:inline;margin:0"><button type="submit" class="ghost recheck-btn" title="Delete local audio and hide from RSS">Delete</button></form>`;
     }
   });
 }

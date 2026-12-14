@@ -459,3 +459,44 @@ def test_home_renders_with_active_queue(tmp_path, monkeypatch):
             assert body["current"]["eta_s"] is not None or body["current"]["done"] == 2
     finally:
         proc_mod._current = old
+
+
+def test_download_retries_transient_error_and_redirected_401(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    from podaddeduct import download as dl
+
+    monkeypatch.setattr(dl, "_RETRY_BACKOFFS", (0.0, 0.0))
+
+    mode = {"case": "proto"}
+    calls1 = {"n": 0}
+    calls2 = {"n": 0}
+
+    def handler(request):
+        if mode["case"] == "proto":
+            calls1["n"] += 1
+            if calls1["n"] == 1:
+                raise httpx.RemoteProtocolError("incomplete chunked read")
+            return httpx.Response(200, content=b"OK_AUDIO", headers={"content-length": "8"})
+        calls2["n"] += 1
+        if str(request.url) == "https://example.com/feed.mp3":
+            return httpx.Response(302, headers={"Location": "https://cdn.example.com/tok1?x=1"})
+        if calls2["n"] == 2:
+            return httpx.Response(401, request=request)
+        return httpx.Response(200, content=b"CDN_OK", headers={"content-length": "6"})
+
+    _fake_client(monkeypatch, handler)
+
+    # Case 1: RemoteProtocolError on attempt 1 -> succeeds on attempt 2.
+    dest1 = tmp_path / "audio" / "701.bin"
+    out1 = asyncio.run(dl.download_file("https://example.com/a.mp3", dest1))
+    assert out1.read_bytes() == b"OK_AUDIO"
+    assert dl.complete_marker_for(dest1).exists()
+    assert calls1["n"] == 2
+
+    # Case 2: Redirected 302 -> CDN 401 -> retried -> succeeds on attempt 2.
+    mode["case"] = "redir"
+    dest2 = tmp_path / "audio" / "702.bin"
+    out2 = asyncio.run(dl.download_file("https://example.com/feed.mp3", dest2))
+    assert out2.read_bytes() == b"CDN_OK"
+    assert dl.complete_marker_for(dest2).exists()
+    assert calls2["n"] == 4

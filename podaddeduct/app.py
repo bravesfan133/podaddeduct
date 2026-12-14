@@ -58,6 +58,9 @@ from .tailscale_funnel import (
 
 logger = logging.getLogger("podaddeduct")
 logging.basicConfig(level=logging.INFO)
+# Keep Discord webhook tokens and noisy HTTP traces out of stderr logs.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from contextlib import asynccontextmanager
 
@@ -213,10 +216,18 @@ async def render_feed_response(
     # Fresh row so title/artwork/description reflect the latest background sync.
     feed = db.get_feed(feed.id) or feed
     limit = db.runtime_int("feed_item_limit", minimum=1, maximum=500)
-    episodes = [
-        e for e in db.list_episodes(feed.id)
-        if e.status in {"ready", "manual"}
-    ][: max(1, limit)]
+    fs = db.get_feed_settings(feed)
+    include_back = bool(fs.get("include_back_catalog", False))
+    if include_back:
+        episodes = [
+            e for e in db.list_episodes(feed.id)
+            if e.status != "dismissed"
+        ][: max(1, limit)]
+    else:
+        episodes = [
+            e for e in db.list_episodes(feed.id)
+            if e.status in {"ready", "manual"}
+        ][: max(1, limit)]
     xml = generate_custom_feed_xml(feed, episodes, base, feed_token=feed_token)
     content = xml.encode("utf-8")
     _feed_cache[cache_key] = (time.monotonic(), content)
@@ -488,10 +499,14 @@ async def settings_page(request: Request) -> HTMLResponse:
         "min_ad_seconds": db.runtime_float("min_ad_seconds", minimum=1.0, maximum=300.0),
         "silence_snap_window": db.runtime_float("silence_snap_window", minimum=0.0, maximum=10.0),
         "delete_original_after_cut": db.runtime_bool("delete_original_after_cut"),
+        "include_back_catalog": db.runtime_bool("include_back_catalog"),
         "gemini_model": db.runtime_str("gemini_model") or settings.gemini_model,
         "gemini_thinking_level": db.runtime_str("gemini_thinking_level") or settings.gemini_thinking_level,
         "gemini_service_tier": db.runtime_str("gemini_service_tier") or settings.gemini_service_tier,
+        "gemini_escalation_model": db.runtime_str("gemini_escalation_model") or settings.gemini_escalation_model,
         "crossfade_ms": db.runtime_float("crossfade_ms", minimum=0.0, maximum=1000.0),
+        "audio_format": db.runtime_str("audio_format") or settings.audio_format,
+        "audio_bitrate": db.runtime_str("audio_bitrate") or settings.audio_bitrate,
         "loudnorm_enabled": db.runtime_bool("loudnorm_enabled"),
         "loudnorm_mode": db.runtime_str("loudnorm_mode") or settings.loudnorm_mode,
         "target_lufs": db.runtime_float("target_lufs", minimum=-30.0, maximum=-5.0) or settings.target_lufs,
@@ -770,6 +785,32 @@ async def save_global_settings(request: Request) -> RedirectResponse:
         if raw not in (None, ""):
             updates[k] = str(raw).strip()
 
+    clear_keys: list[str] = []
+    if "gemini_escalation_model" in form:
+        raw_esc = str(form.get("gemini_escalation_model") or "").strip()
+        if raw_esc == "":
+            clear_keys.append("gemini_escalation_model")
+        else:
+            updates["gemini_escalation_model"] = raw_esc
+
+    raw_fmt = form.get("audio_format")
+    clear_cache = False
+    if raw_fmt not in (None, ""):
+        fmt = str(raw_fmt).strip().lower()
+        if fmt not in {"m4a", "mp3"}:
+            errors.append("audio_format must be m4a or mp3.")
+        else:
+            updates["audio_format"] = fmt
+            clear_cache = True
+
+    raw_br = form.get("audio_bitrate")
+    if raw_br not in (None, ""):
+        br = str(raw_br).strip().lower()
+        if br not in {"48k", "64k", "96k", "128k"}:
+            errors.append("audio_bitrate must be one of 48k, 64k, 96k, 128k.")
+        else:
+            updates["audio_bitrate"] = br
+
     raw_base = str(form.get("public_base_url") or "").strip().rstrip("/")
     if raw_base:
         import ipaddress as _ipaddress
@@ -801,14 +842,29 @@ async def save_global_settings(request: Request) -> RedirectResponse:
     elif form.get("public_base_url") == "":
         updates["public_base_url"] = ""
 
-    for k in ("delete_original_after_cut", "loudnorm_enabled"):
-        if k in form:
-            updates[k] = "true" if str(form.get(k)).lower() in {"1", "on", "true"} else "false"
-        elif form.get("settings_form") and (k == "delete_original_after_cut" or "loudnorm_present" in form):
-            updates[k] = "false"
+    if "delete_original_after_cut" in form:
+        updates["delete_original_after_cut"] = "true" if str(form.get("delete_original_after_cut")).lower() in {"1", "on", "true"} else "false"
+    elif form.get("settings_form") and "delete_original_present" in form:
+        updates["delete_original_after_cut"] = "false"
 
+    if "loudnorm_enabled" in form:
+        updates["loudnorm_enabled"] = "true" if str(form.get("loudnorm_enabled")).lower() in {"1", "on", "true"} else "false"
+    elif form.get("settings_form") and "loudnorm_present" in form:
+        updates["loudnorm_enabled"] = "false"
+
+    if "include_back_catalog" in form:
+        updates["include_back_catalog"] = "true" if str(form.get("include_back_catalog")).lower() in {"1", "on", "true"} else "false"
+        clear_cache = True
+    elif form.get("settings_form") and "include_back_catalog_present" in form:
+        updates["include_back_catalog"] = "false"
+        clear_cache = True
+
+    if clear_keys:
+        db.clear_global_settings(clear_keys)
     if updates:
         db.set_global_settings(updates)
+    if clear_cache:
+        _feed_cache.clear()
     from urllib.parse import quote as _quote
 
     dest = "/settings?saved=settings"
@@ -887,9 +943,12 @@ async def api_gemini_test(request: Request) -> JSONResponse:
     try:
         from google import genai
         from google.genai import types
+        from .detectors.gemini_hydrogen import _supports_temperature
 
         client = genai.Client(api_key=key)
-        cfg_kw: dict = {"temperature": 0.0}
+        cfg_kw: dict = {}
+        if _supports_temperature(model):
+            cfg_kw["temperature"] = 0.0
         if tier and tier != "standard":
             cfg_kw["service_tier"] = tier
         resp = client.models.generate_content(
@@ -978,6 +1037,8 @@ def _show_page(feed: db.Feed, request: Request) -> HTMLResponse:
             "feed_settings": db.get_feed_settings(feed),
             "keep_last_raw": db.feed_keep_last_raw(feed),
             "keep_last_global": db.global_keep_last(),
+            "include_back_catalog_raw": db.feed_back_catalog_raw(feed),
+            "include_back_catalog_global": db.global_include_back_catalog(),
             "episodes": episodes,
             "rows": rows,
             "total_episodes": total,
@@ -1039,8 +1100,17 @@ async def save_show_settings(slug: str, request: Request) -> RedirectResponse:
             updates["keep_last"] = max(1, min(50, int(str(form.get("keep_last")))))
         except ValueError:
             pass
+    if "include_back_catalog" in form:
+        bc_val = str(form.get("include_back_catalog") or "").strip().lower()
+        if bc_val in {"", "inherit"}:
+            updates["include_back_catalog"] = None
+        elif bc_val in {"1", "true", "on", "yes"}:
+            updates["include_back_catalog"] = True
+        elif bc_val in {"0", "false", "off", "no"}:
+            updates["include_back_catalog"] = False
     if updates:
         db.update_feed_settings(feed.id, updates)
+        _feed_cache.clear()
         from .retain import run_janitor
 
         try:
@@ -1096,12 +1166,14 @@ async def reprocess_show(slug: str, request: Request) -> RedirectResponse:
 
 @app.post("/settings/reprocess-all")
 async def reprocess_all_settings(request: Request) -> RedirectResponse:
-    """Re-queue every episode across every show for ad re-detection."""
+    """Re-queue every non-dismissed episode across every show for ad re-detection."""
     if not _authed(request):
         return RedirectResponse("/login", status_code=303)
     queued = 0
     for feed in db.list_feeds():
         for ep in db.list_episodes(feed.id):
+            if ep.status == "dismissed":
+                continue
             if await enqueue_episode(ep.id, reseed=True):
                 queued += 1
     return RedirectResponse(f"/settings?saved=reprocess&n={queued}", status_code=303)
@@ -1216,6 +1288,28 @@ async def reseed_episode(episode_id: int, request: Request) -> RedirectResponse:
     return await recheck_episode(episode_id, request)
 
 
+@app.post("/episodes/{episode_id}/delete")
+async def delete_episode_route(episode_id: int, request: Request) -> RedirectResponse:
+    if not _authed(request):
+        return RedirectResponse("/login", status_code=303)
+    from .retain import dismiss_episode
+
+    ep = db.get_episode(episode_id)
+    if not ep:
+        raise HTTPException(404, "Episode not found")
+    feed = db.get_feed(ep.feed_id)
+    dismiss_episode(episode_id)
+    _feed_cache.clear()
+    from urllib.parse import urlparse as _urlparse
+
+    path = _urlparse(request.headers.get("referer") or "").path
+    if path.startswith("/shows/"):
+        return RedirectResponse(path, status_code=303)
+    if feed:
+        return RedirectResponse(f"/shows/{feed.slug}", status_code=303)
+    return RedirectResponse("/", status_code=303)
+
+
 @app.post("/episodes/{episode_id}/ranges")
 async def save_ranges(
     episode_id: int,
@@ -1272,6 +1366,8 @@ async def _serve_episode_audio(episode_id: int, request: Request) -> Response:
     served = db.served_audio_path(ep)
     finished = ep.status in {"ready", "manual"}
 
+    from .cut import audio_mime_for_path
+
     if request.method == "HEAD":
         if served and served.exists() and (has_clean or finished):
             try:
@@ -1279,7 +1375,7 @@ async def _serve_episode_audio(episode_id: int, request: Request) -> Response:
                 from email.utils import formatdate
 
                 headers = {
-                    "content-type": "audio/mpeg",
+                    "content-type": audio_mime_for_path(served),
                     "content-length": str(st.st_size),
                     "accept-ranges": "bytes",
                     "last-modified": formatdate(st.st_mtime, usegmt=True),
@@ -1302,7 +1398,9 @@ async def _serve_episode_audio(episode_id: int, request: Request) -> Response:
                 db.update_episode(episode_id, size_bytes=size)
         except OSError:
             pass
-        return FileResponse(served, media_type="audio/mpeg", filename=f"{episode_id}.mp3")
+        mime = audio_mime_for_path(served)
+        ext = served.suffix.lower() or ".mp3"
+        return FileResponse(served, media_type=mime, filename=f"{episode_id}{ext}")
 
     await enqueue_episode(episode_id, priority=True)
     return Response(
@@ -1640,6 +1738,24 @@ async def api_prepare_episode(episode_id: int, request: Request) -> JSONResponse
     recheck = bool((body or {}).get("recheck", False))
     queued = await enqueue_episode(episode_id, reseed=recheck, priority=True)
     return JSONResponse({"ok": True, "episode_id": episode_id, "queued": queued, "recheck": recheck})
+
+
+@app.delete("/api/episodes/{episode_id}")
+async def api_delete_episode(episode_id: int, request: Request) -> JSONResponse:
+    if not _authed(request):
+        raise HTTPException(401, "Sign in first.")
+    from .retain import dismiss_episode
+
+    ep = db.get_episode(episode_id)
+    if not ep:
+        raise HTTPException(404, "Episode not found")
+    updated = dismiss_episode(episode_id)
+    _feed_cache.clear()
+    return JSONResponse({
+        "ok": True,
+        "episode_id": episode_id,
+        "status": updated.status if updated else "dismissed",
+    })
 
 
 

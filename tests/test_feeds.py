@@ -116,3 +116,55 @@ def test_generate_custom_feed_empty(tmp_path, monkeypatch):
     assert xml.count("<item>") == 1
     assert "Subscribed — waiting for next new episode" in xml
     assert "http://localhost:8080/f/tok123/placeholder.mp3" in xml
+
+
+def test_fetch_feed_retries_identity_on_decoding_error(monkeypatch):
+    import asyncio
+    import httpx
+    from podaddeduct import feeds as feeds_mod
+
+    seen_headers: list[dict] = []
+
+    class _Resp:
+        def __init__(self, content: bytes):
+            self.content = content
+
+        def raise_for_status(self):
+            return None
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            seen_headers.append(dict(kwargs.get("headers") or {}))
+            if len(seen_headers) == 1:
+                raise httpx.DecodingError("corrupt gzip")
+            return _Resp(b"<rss/>")
+
+    monkeypatch.setattr(feeds_mod.httpx, "AsyncClient", _Client)
+    data = asyncio.run(feeds_mod.fetch_feed_bytes("https://feeds.megaphone.fm/test"))
+    assert data == b"<rss/>"
+    assert len(seen_headers) == 2
+    assert seen_headers[1].get("Accept-Encoding") == "identity"
+
+
+def test_m4a_enclosure_uses_audio_mp4_mime(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    (tmp_path / "audio").mkdir()
+    db.init_db()
+    feed = db.create_feed(slug="m4a", upstream_url="https://example.com/m4a.xml", title="M4A Show")
+    ep = db.upsert_episode(feed.id, guid="m1", title="Ep M4A", enclosure_url="https://example.com/e1.mp3", pub_date=None)
+    clean = tmp_path / "audio" / f"{ep.id}.clean.m4a"
+    clean.write_bytes(b"ftypM4A " * 20)
+    db.update_episode(ep.id, clean_audio_path=str(clean), duration_seconds=120.0, status="ready")
+    ep = db.get_episode(ep.id)
+    assert ep is not None
+    xml = generate_custom_feed_xml(feed, [ep], "http://localhost:8080")
+    assert 'type="audio/mp4"' in xml

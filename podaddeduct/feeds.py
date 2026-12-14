@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 from email.utils import format_datetime, parsedate_to_datetime
 from pathlib import Path
@@ -11,8 +12,11 @@ import feedparser
 import httpx
 
 from .config import settings
+from .cut import audio_mime_for_path
 from . import db
 from .ptranscript import parse_transcript_tags, pick_transcript
+
+logger = logging.getLogger("podaddeduct.feeds")
 
 SLUG_RE = re.compile(r"[^a-z0-9]+")
 
@@ -98,9 +102,18 @@ async def fetch_feed_bytes(url: str) -> bytes:
         follow_redirects=True,
         headers={"User-Agent": settings.user_agent},
     ) as client:
-        resp = await client.get(url)
-        resp.raise_for_status()
-        return resp.content
+        try:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            return resp.content
+        except httpx.DecodingError as exc:
+            logger.warning("Feed %s gzip/deflate decoding failed (%s); retrying uncompressed", url, exc)
+            resp = await client.get(
+                url,
+                headers={"User-Agent": settings.user_agent, "Accept-Encoding": "identity"},
+            )
+            resp.raise_for_status()
+            return resp.content
 
 
 def parse_feed(content: bytes, href: str | None = None) -> feedparser.FeedParserDict:
@@ -222,6 +235,7 @@ def rewrite_feed_xml(
             except OSError:
                 pass
             enc_url = enclosure_url_for(ep, public_base, served)
+            mime = audio_mime_for_path(served)
 
         duration_tag = ""
         itunes_duration = getattr(entry, "itunes_duration", None)
@@ -289,6 +303,7 @@ def generate_custom_feed_xml(
         href = escape(feed.artwork_url)
         image = f'<itunes:image href="{href}"/>\n    <image><url>{href}</url></image>'
 
+    default_fmt = db.runtime_str("audio_format") or settings.audio_format
     items: list[str] = []
     for ep in episodes:
         title = _xml_text(ep.title or "Episode")
@@ -304,6 +319,7 @@ def generate_custom_feed_xml(
             except OSError:
                 pass
             enc_url = enclosure_url_for(ep, public_base, served, feed_token=feed_token)
+        mime = audio_mime_for_path(served, fallback_format=default_fmt)
 
         duration_tag = ""
         if ep.duration_seconds:
@@ -322,7 +338,7 @@ def generate_custom_feed_xml(
       <guid isPermaLink="false">{escape(player_guid(ep))}</guid>
       <link>{escape(enc_url)}</link>
       <pubDate>{escape(pub_out)}</pubDate>
-      <enclosure url="{escape(enc_url)}" length="{escape(length)}" type="audio/mpeg" />
+      <enclosure url="{escape(enc_url)}" length="{escape(length)}" type="{escape(mime)}" />
     </item>"""
         )
 

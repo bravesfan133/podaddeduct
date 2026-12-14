@@ -29,6 +29,8 @@
       <span class="pill warn">Cleaning… this page updates itself</span>
     {% elif episode.status == 'error' %}
       <span class="pill warn">Needs attention</span>
+    {% elif episode.status == 'dismissed' %}
+      <span class="pill muted">Deleted — hidden from RSS</span>
     {% elif is_new %}
       <span class="pill">New — press Prepare below</span>
     {% else %}
@@ -62,7 +64,7 @@
   {% endif %}
   {% if key_saved %}<p class="muted ok">Key saved — press Re-check.</p>{% endif %}
 
-  {% if episode.status in ('working', 'pending') or (not has_audio and episode.status not in ('ready', 'manual', 'error')) %}
+  {% if episode.status in ('working', 'pending') or (not has_audio and episode.status not in ('ready', 'manual', 'error', 'dismissed')) %}
   <div class="player" id="progressCard">
     <b id="progressHeading">{% if episode.status == 'working' %}Cleaning this episode{% else %}Waiting to clean{% endif %}</b>
     <p class="muted" style="margin:0.35rem 0 0" id="progressBlurb">
@@ -89,11 +91,16 @@
   </div>
   {% elif not has_audio %}
   <div class="player">
-    <b>This episode isn't prepared yet.</b>
+    <b>{% if episode.status == 'dismissed' %}This episode was deleted.{% else %}This episode isn't prepared yet.{% endif %}</b>
     <p class="muted">Press Prepare — it downloads once, finds the ads, and saves a clean copy. Old episodes delete themselves later.</p>
-    <form method="post" action="/episodes/{{ episode.id }}/recheck">
+    <form method="post" action="/episodes/{{ episode.id }}/recheck" style="display:inline">
       <button type="submit">Prepare this episode</button>
     </form>
+    {% if episode.status != 'dismissed' %}
+    <form method="post" action="/episodes/{{ episode.id }}/delete" style="display:inline">
+      <button type="submit" class="danger">Delete episode</button>
+    </form>
+    {% endif %}
   </div>
   {% else %}
   <div class="player">
@@ -107,8 +114,11 @@
     {% endif %}
     {% if has_audio and (has_clean or episode.status in ('ready', 'manual')) %}<audio id="player" controls preload="metadata" src="/audio/{{ episode.id }}"></audio>{% endif %}
     <p class="muted" id="nowPlaying" style="margin-bottom:0"></p>
-    <form method="post" action="/episodes/{{ episode.id }}/recheck" style="margin-top:0.75rem">
+    <form method="post" action="/episodes/{{ episode.id }}/recheck" style="display:inline;margin-top:0.75rem">
       <button class="ghost" type="submit">Re-check for ads</button>
+    </form>
+    <form method="post" action="/episodes/{{ episode.id }}/delete" style="display:inline;margin-top:0.75rem">
+      <button class="danger" type="submit">Delete episode</button>
     </form>
   </div>
   {% endif %}
