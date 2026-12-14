@@ -190,8 +190,8 @@ def rewrite_feed_xml(
         href = escape(image_href)
         image = f"<itunes:image href=\"{href}\"/>\n    <image><url>{href}</url></image>"
 
-    limit = item_limit if item_limit is not None else db.runtime_int("feed_item_limit", minimum=1, maximum=500)
-    entries = list(parsed.entries[: max(1, limit)])
+    limit = item_limit if item_limit is not None else db.runtime_int("feed_item_limit", minimum=0, maximum=5000)
+    entries = list(parsed.entries[:limit]) if limit > 0 else list(parsed.entries)
 
     # Every tracked episode is listed, newest first — exactly like a normal
     # podcast feed. Tapping an unready episode makes the player retry

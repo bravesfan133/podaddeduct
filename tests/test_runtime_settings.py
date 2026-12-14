@@ -307,3 +307,33 @@ def test_global_save_accepts_audio_format_bitrate_escalation_and_back_catalog(tm
         )
         assert bad.status_code == 303
         assert "err=" in (bad.headers.get("location") or "")
+
+
+def test_rss_episodes_global_and_show_labels_and_unlimited_limit(tmp_path, monkeypatch):
+    _setup(tmp_path, monkeypatch)
+    from podaddeduct.app import app
+
+    feed = db.create_feed(slug="labels", upstream_url="https://example.com/labels.xml", title="Labels")
+    with TestClient(app) as client:
+        s_page = client.get("/settings")
+        assert s_page.status_code == 200
+        assert 'id="rss-episodes"' in s_page.text
+        assert "All episodes (process older on demand)" in s_page.text
+        assert "Episodes per feed" in s_page.text
+        assert "Pocket Casts" not in s_page.text
+
+        show_page = client.get(f"/shows/{feed.slug}")
+        assert show_page.status_code == 200
+        assert 'href="/settings#rss-episodes"' in show_page.text
+        assert "All episodes (process older on demand)" in show_page.text
+        assert "Pocket Casts" not in show_page.text
+
+        r_save = client.post(
+            "/settings/global",
+            data={"include_back_catalog": "1", "feed_item_limit": "0"},
+            follow_redirects=False,
+        )
+        assert r_save.status_code == 303
+        assert "err=" not in (r_save.headers.get("location") or "")
+        assert db.runtime_bool("include_back_catalog") is True
+        assert db.runtime_int("feed_item_limit", minimum=0, maximum=5000) == 0

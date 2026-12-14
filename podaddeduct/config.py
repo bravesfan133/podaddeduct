@@ -46,7 +46,7 @@ class Settings(BaseSettings):
     poll_minutes: int = 30
     # When a new episode appears, prepare the latest 1 automatically.
     auto_prepare_latest: bool = True
-    # Include unprocessed/evicted back-catalog episodes in RSS XML (for Pocket Casts etc.).
+    # Include all non-dismissed episodes in RSS XML (older ones process on demand).
     include_back_catalog: bool = False
     # Optional shared password when exposed via tunnel (empty = no login locally).
     app_password: str = ""

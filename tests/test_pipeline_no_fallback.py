@@ -426,6 +426,38 @@ def test_delete_episode_route_and_back_catalog_rss_toggle(tmp_path, monkeypatch)
         assert "Old Back Catalog Ep" in r2.text
         assert "Dismissed Ep" not in r2.text
 
+        # Verify feed_item_limit=1 caps RSS output, and feed_item_limit=0 serves all non-dismissed episodes.
+        ep_extra = db.upsert_episode(
+            feed.id,
+            guid="p2",
+            title="Second Back Catalog Ep",
+            enclosure_url="https://example.com/p2.mp3",
+            pub_date="Thu, 04 Jan 2025 00:00:00 GMT",
+        )
+        assert ep_extra is not None
+        r_lim1 = client.post(
+            "/settings/global",
+            data={"feed_item_limit": "1"},
+            follow_redirects=False,
+        )
+        assert r_lim1.status_code == 303
+        r_xml_lim1 = client.get(f"/feeds/{feed.slug}.xml")
+        assert r_xml_lim1.status_code == 200
+        assert r_xml_lim1.text.count("<item>") == 1
+
+        r_lim0 = client.post(
+            "/settings/global",
+            data={"feed_item_limit": "0"},
+            follow_redirects=False,
+        )
+        assert r_lim0.status_code == 303
+        r_xml_lim0 = client.get(f"/feeds/{feed.slug}.xml")
+        assert r_xml_lim0.status_code == 200
+        assert "Ready Ep" in r_xml_lim0.text
+        assert "Old Back Catalog Ep" in r_xml_lim0.text
+        assert "Second Back Catalog Ep" in r_xml_lim0.text
+        assert "Dismissed Ep" not in r_xml_lim0.text
+
         # Delete via web POST route too.
         r_post_del = client.post(f"/episodes/{ep_pending.id}/delete", follow_redirects=False)
         assert r_post_del.status_code == 303

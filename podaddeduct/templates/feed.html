@@ -74,11 +74,11 @@
         <div><label><input type="checkbox" name="loudnorm" value="1" {% if feed_settings.get('loudnorm', True) %}checked{% endif %} /> Loudness normalization (<code>loudnorm</code>)</label></div>
         <div><label>Keep latest <span class="muted">(empty = global: {{ keep_last_global }})</span></label><input type="number" name="keep_last" min="1" max="50" value="{{ keep_last_raw or '' }}" placeholder="{{ keep_last_global }}" /></div>
         <div>
-          <label>RSS episodes <span class="muted">(global: {{ 'Back catalog' if include_back_catalog_global else 'Ready only' }})</span></label>
+          <label>RSS episodes <span class="muted">(global: <a href="/settings#rss-episodes">{{ 'All episodes' if include_back_catalog_global else 'Ready only' }}</a>)</span></label>
           <select name="include_back_catalog">
             <option value="" {% if include_back_catalog_raw is none %}selected{% endif %}>Inherit global</option>
-            <option value="1" {% if include_back_catalog_raw is sameas true %}selected{% endif %}>Full back catalog (Pocket Casts)</option>
-            <option value="0" {% if include_back_catalog_raw is sameas false %}selected{% endif %}>Ready only (Overcast)</option>
+            <option value="1" {% if include_back_catalog_raw is sameas true %}selected{% endif %}>All episodes (process older on demand)</option>
+            <option value="0" {% if include_back_catalog_raw is sameas false %}selected{% endif %}>Ready only</option>
           </select>
         </div>
       </div>

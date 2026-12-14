@@ -215,19 +215,21 @@ async def render_feed_response(
 
     # Fresh row so title/artwork/description reflect the latest background sync.
     feed = db.get_feed(feed.id) or feed
-    limit = db.runtime_int("feed_item_limit", minimum=1, maximum=500)
+    limit = db.runtime_int("feed_item_limit", minimum=0, maximum=5000)
     fs = db.get_feed_settings(feed)
     include_back = bool(fs.get("include_back_catalog", False))
     if include_back:
         episodes = [
             e for e in db.list_episodes(feed.id)
             if e.status != "dismissed"
-        ][: max(1, limit)]
+        ]
     else:
         episodes = [
             e for e in db.list_episodes(feed.id)
             if e.status in {"ready", "manual"}
-        ][: max(1, limit)]
+        ]
+    if limit > 0:
+        episodes = episodes[:limit]
     xml = generate_custom_feed_xml(feed, episodes, base, feed_token=feed_token)
     content = xml.encode("utf-8")
     _feed_cache[cache_key] = (time.monotonic(), content)
@@ -495,7 +497,7 @@ async def settings_page(request: Request) -> HTMLResponse:
     eff = {
         "public_base_url": configured_public_base(),
         "process_recent": db.runtime_int("process_recent", minimum=1, maximum=20),
-        "feed_item_limit": db.runtime_int("feed_item_limit", minimum=1, maximum=500),
+        "feed_item_limit": db.runtime_int("feed_item_limit", minimum=0, maximum=5000),
         "min_ad_seconds": db.runtime_float("min_ad_seconds", minimum=1.0, maximum=300.0),
         "silence_snap_window": db.runtime_float("silence_snap_window", minimum=0.0, maximum=10.0),
         "delete_original_after_cut": db.runtime_bool("delete_original_after_cut"),
@@ -775,9 +777,11 @@ async def save_global_settings(request: Request) -> RedirectResponse:
             num(k, minimum=-30.0, maximum=-5.0)
         elif k == "crossfade_ms":
             num(k, minimum=0.0, maximum=1000.0)
+        elif k == "feed_item_limit":
+            num(k, minimum=0, maximum=5000)
         else:
             num(k, minimum=0.1 if k in {"max_cache_gb", "min_ad_seconds", "silence_snap_window"} else 1,
-                maximum=500 if k == "feed_item_limit" else 1440 if k == "poll_minutes" else 365 if k == "delete_after_days" else 50)
+                maximum=1440 if k == "poll_minutes" else 365 if k == "delete_after_days" else 50)
 
     for k in ("gemini_model", "gemini_thinking_level", "gemini_service_tier", "loudnorm_mode",
               "stt_python", "stt_sidecar", "stt_model"):
@@ -862,6 +866,8 @@ async def save_global_settings(request: Request) -> RedirectResponse:
     if clear_keys:
         db.clear_global_settings(clear_keys)
     if updates:
+        if "feed_item_limit" in updates:
+            clear_cache = True
         db.set_global_settings(updates)
     if clear_cache:
         _feed_cache.clear()
