@@ -5,6 +5,7 @@ import logging
 import math
 import re
 import shutil
+import struct
 import subprocess
 from pathlib import Path
 
@@ -54,6 +55,171 @@ def all_clean_paths_for(episode_id: int) -> list[Path]:
         settings.audio_dir / f"{episode_id}.clean.m4a",
         settings.audio_dir / f"{episode_id}.clean.partial.m4a",
     ]
+
+
+_M4A_CONTAINERS = {b"moov", b"trak", b"edts"}
+
+
+def _inspect_m4a_timing(path: Path) -> dict[str, object]:
+    """Parse MP4 mvhd/tkhd/elst boxes to inspect timescales and 32-bit vs 64-bit box versions."""
+    info: dict[str, object] = {"tkhd": [], "elst": []}
+
+    def _read_exact(f, n: int) -> bytes:
+        buf = f.read(n)
+        if len(buf) != n:
+            raise struct.error(f"short read: expected {n}, got {len(buf)}")
+        return buf
+
+    def _walk(f, start: int, end: int) -> None:
+        pos = start
+        while pos + 8 <= end:
+            f.seek(pos)
+            hdr = f.read(8)
+            if len(hdr) < 8:
+                break
+            size, btype = struct.unpack(">I4s", hdr)
+            hdr_len = 8
+            if size == 1:
+                ext = f.read(8)
+                if len(ext) < 8:
+                    break
+                size = struct.unpack(">Q", ext)[0]
+                hdr_len = 16
+            elif size == 0:
+                size = end - pos
+            if size < hdr_len:
+                break
+            box_end = min(end, pos + size)
+            payload_start = pos + hdr_len
+
+            if btype == b"mvhd" and payload_start + 4 <= box_end:
+                ver = _read_exact(f, 1)[0]
+                _read_exact(f, 3)
+                if ver == 0 and payload_start + 20 <= box_end:
+                    _, _, ts, dur = struct.unpack(">IIII", _read_exact(f, 16))
+                    info["mvhd"] = (ver, ts, dur)
+                elif ver == 1 and payload_start + 32 <= box_end:
+                    _, _, ts, dur = struct.unpack(">QQIQ", _read_exact(f, 28))
+                    info["mvhd"] = (ver, ts, dur)
+            elif btype == b"tkhd" and payload_start + 4 <= box_end:
+                ver = _read_exact(f, 1)[0]
+                _read_exact(f, 3)
+                if ver == 0 and payload_start + 24 <= box_end:
+                    _, _, _, _, dur = struct.unpack(">IIIII", _read_exact(f, 20))
+                    info["tkhd"].append((ver, dur))  # type: ignore[union-attr]
+                elif ver == 1 and payload_start + 36 <= box_end:
+                    _, _, _, _, dur = struct.unpack(">QQIIQ", _read_exact(f, 32))
+                    info["tkhd"].append((ver, dur))  # type: ignore[union-attr]
+            elif btype == b"elst" and payload_start + 8 <= box_end:
+                ver = _read_exact(f, 1)[0]
+                _read_exact(f, 3)
+                cnt = struct.unpack(">I", _read_exact(f, 4))[0]
+                entry_fmt = ">Iihh" if ver == 0 else ">Qqhh"
+                entry_size = struct.calcsize(entry_fmt)
+                if ver in (0, 1) and payload_start + 8 + cnt * entry_size <= box_end:
+                    entries: list[tuple[int, int]] = []
+                    for _ in range(cnt):
+                        sd, mt, _, _ = struct.unpack(entry_fmt, _read_exact(f, entry_size))
+                        entries.append((sd, mt))
+                    info["elst"].append((ver, entries))  # type: ignore[union-attr]
+            elif btype in _M4A_CONTAINERS:
+                _walk(f, payload_start, box_end)
+
+            pos = box_end
+
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            file_size = f.tell()
+            _walk(f, 0, file_size)
+    except (OSError, struct.error):
+        return {}
+
+    if "mvhd" not in info:
+        return {}
+    return info
+
+
+def m4a_needs_timescale_repair(path: Path) -> bool:
+    """Return True if an M4A has CoreAudio-unsafe 64-bit/high-timescale mvhd/tkhd/elst boxes."""
+    info = _inspect_m4a_timing(path)
+    if "mvhd" not in info:
+        return False
+    mvhd_ver, mvhd_ts, mvhd_dur = info["mvhd"]  # type: ignore[misc]
+    if mvhd_ver != 0 or mvhd_ts > 96000 or mvhd_dur >= (1 << 31):
+        return True
+    for ver, dur in info.get("tkhd", []):  # type: ignore[assignment]
+        if ver != 0 or dur >= (1 << 31):
+            return True
+    for ver, entries in info.get("elst", []):  # type: ignore[assignment]
+        if ver != 0:
+            return True
+        for sd, _mt in entries:
+            if sd >= (1 << 31):
+                return True
+    return False
+
+
+def repair_m4a_timescale(path: Path | str, *, ffmpeg: str | None = None) -> bool:
+    """Losslessly remux an M4A with -movie_timescale 1000 so Apple CoreAudio reads full duration."""
+    path = Path(path)
+    if not path.exists() or path.suffix.lower() not in {".m4a", ".mp4", ".aac"}:
+        return False
+    if not m4a_needs_timescale_repair(path):
+        return False
+
+    orig_dur = probe_duration(path)
+    ff = ffmpeg or find_ffmpeg()
+    tmp = path.with_name(path.stem + ".repair" + path.suffix)
+    cmd = [
+        ff,
+        "-hide_banner",
+        "-y",
+        "-i",
+        str(path),
+        "-map",
+        "0:a",
+        "-map",
+        "0:v?",
+        "-c",
+        "copy",
+        "-map_metadata",
+        "0",
+        "-movie_timescale",
+        "1000",
+        "-movflags",
+        "+faststart",
+        str(tmp),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0 or not tmp.exists():
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"ffmpeg repair_m4a_timescale failed ({proc.returncode}): {(proc.stderr or '')[-2000:]}"
+        )
+
+    new_dur = probe_duration(tmp)
+    if orig_dur > 5.0 and (new_dur <= 0.0 or abs(new_dur - orig_dur) > max(2.0, orig_dur * 0.02)):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"ffmpeg repair_m4a_timescale duration mismatch ({new_dur:.1f}s vs {orig_dur:.1f}s)"
+        )
+
+    if m4a_needs_timescale_repair(tmp):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(f"ffmpeg repair_m4a_timescale did not fix timing headers for {path.name}")
+
+    tmp.replace(path)
+    return True
 
 
 def _has_valid_attached_pic(path: Path) -> bool:
@@ -601,6 +767,11 @@ def cut_and_normalize(
                     bitrate,
                     "-ar",
                     str(sample_rate),
+                    # Pin movie timescale to 1000 Hz: FFmpeg 9 defaults to LCM of track timescales
+                    # (e.g. 44100 & 90k art = 4.41 MHz), overflowing 32-bit elst/mvhd >16 min and
+                    # causing Apple CoreAudio / Overcast to truncate elst duration to low 32 bits.
+                    "-movie_timescale",
+                    "1000",
                     "-movflags",
                     "+faststart",
                 ]
@@ -665,6 +836,14 @@ def cut_and_normalize(
             pass
         raise RuntimeError(
             f"ffmpeg cut_and_normalize produced truncated output ({actual_dur:.1f}s vs expected ~{expected_dur:.1f}s)"
+        )
+    if is_m4a and m4a_needs_timescale_repair(tmp):
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"ffmpeg cut_and_normalize produced CoreAudio-unsafe M4A timing headers for {dest.name}"
         )
 
     tmp.replace(dest)

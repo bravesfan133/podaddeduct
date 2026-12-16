@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import json
+import re
+import shutil
 import subprocess
 from pathlib import Path
 
 from podaddeduct.cut import (
+    _inspect_m4a_timing,
     build_crossfade_filter,
     cut_and_normalize,
+    m4a_needs_timescale_repair,
     measure_loudnorm_stats,
     parse_loudnorm_json,
+    repair_m4a_timescale,
 )
 from podaddeduct.decode import find_ffmpeg, find_ffprobe, probe_duration
 from podaddeduct.intervals import Interval
@@ -355,3 +360,178 @@ def test_cut_and_normalize_m4a_aac_and_skips_broken_attached_pic(tmp_path, monke
     )
     monkeypatch.setattr(cut_mod.subprocess, "run", lambda *a, **kw: fake_proc)
     assert cut_mod._has_valid_attached_pic(src) is False
+
+
+def _make_mp3_with_cover(ffmpeg: str, tmp_path: Path, name: str = "src.mp3") -> Path:
+    cover = tmp_path / f"{name}.cover.jpg"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=teal:s=64x64:d=0.1",
+            "-frames:v",
+            "1",
+            str(cover),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    src = tmp_path / name
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=12",
+            "-i",
+            str(cover),
+            "-map",
+            "0:a",
+            "-map",
+            "1:v",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "64k",
+            "-ar",
+            "44100",
+            "-c:v",
+            "mjpeg",
+            "-disposition:v:0",
+            "attached_pic",
+            "-metadata",
+            "title=Episode Title",
+            "-metadata",
+            "album=Show Name",
+            "-id3v2_version",
+            "3",
+            str(src),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    return src
+
+
+def test_cut_and_normalize_m4a_with_attached_pic_uses_safe_movie_timescale(tmp_path: Path):
+    ffmpeg = find_ffmpeg()
+    ffprobe = find_ffprobe()
+    assert ffmpeg and ffprobe
+
+    src = _make_mp3_with_cover(ffmpeg, tmp_path, "with_art.mp3")
+    dest = tmp_path / "out.clean.m4a"
+    cut_and_normalize(
+        src,
+        [Interval(4.0, 7.0)],
+        dest,
+        crossfade_ms=150.0,
+        loudnorm=False,
+        bitrate="64k",
+    )
+    assert dest.exists()
+    out_dur = probe_duration(dest)
+    assert 8.5 <= out_dur <= 9.2
+
+    info = json.loads(
+        subprocess.run(
+            [ffprobe, "-v", "error", "-show_format", "-show_streams", "-of", "json", str(dest)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    streams = info.get("streams") or []
+    assert any(s.get("codec_name") == "aac" for s in streams)
+    assert any(
+        s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic") == 1
+        for s in streams
+    )
+    tags = {k.lower(): v for k, v in (info.get("format", {}).get("tags") or {}).items()}
+    assert tags.get("title") == "Episode Title"
+    assert tags.get("album") == "Show Name"
+
+    timing = _inspect_m4a_timing(dest)
+    assert "mvhd" in timing
+    mvhd_ver, mvhd_ts, _mvhd_dur = timing["mvhd"]  # type: ignore[misc]
+    assert mvhd_ver == 0
+    assert mvhd_ts == 1000
+    assert all(ver == 0 for ver, _entries in timing["elst"])  # type: ignore[misc]
+    assert m4a_needs_timescale_repair(dest) is False
+
+    afinfo = shutil.which("afinfo")
+    if afinfo:
+        af_out = subprocess.check_output([afinfo, str(dest)], text=True)
+        m = re.search(r"estimated duration:\s+([\d.]+)", af_out)
+        assert m is not None
+        assert 8.4 <= float(m.group(1)) <= 9.3
+
+
+def test_repair_m4a_timescale_fixes_high_timescale_and_is_idempotent(tmp_path: Path):
+    ffmpeg = find_ffmpeg()
+    ffprobe = find_ffprobe()
+    assert ffmpeg and ffprobe
+
+    src = _make_mp3_with_cover(ffmpeg, tmp_path, "repair_src.mp3")
+    bad = tmp_path / "bad.clean.m4a"
+    subprocess.run(
+        [
+            ffmpeg,
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(src),
+            "-map",
+            "0:a",
+            "-map",
+            "0:v:0",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "64k",
+            "-ar",
+            "44100",
+            "-c:v",
+            "copy",
+            "-disposition:v:0",
+            "attached_pic",
+            "-movie_timescale",
+            "4410000",
+            "-movflags",
+            "+faststart",
+            "-map_metadata",
+            "0",
+            str(bad),
+        ],
+        check=True,
+        capture_output=True,
+    )
+    orig_dur = probe_duration(bad)
+    assert m4a_needs_timescale_repair(bad) is True
+
+    assert repair_m4a_timescale(bad, ffmpeg=ffmpeg) is True
+    assert m4a_needs_timescale_repair(bad) is False
+    timing = _inspect_m4a_timing(bad)
+    assert timing["mvhd"][1] == 1000  # type: ignore[index]
+    assert abs(probe_duration(bad) - orig_dur) <= 0.2
+
+    info = json.loads(
+        subprocess.run(
+            [ffprobe, "-v", "error", "-show_streams", "-of", "json", str(bad)],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+    )
+    assert any(
+        s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic") == 1
+        for s in info.get("streams", [])
+    )
+
+    assert repair_m4a_timescale(bad, ffmpeg=ffmpeg) is False
